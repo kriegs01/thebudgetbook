@@ -939,6 +939,16 @@ const creditBudgetAccounts = React.useMemo(() => {
 const effectiveCategories = React.useMemo(() => {
   const list = [...(categories || [])];
   
+  // 🟢 NEW: Force inject 'Fixed' so rollovers always have a home in the UI!
+  if (!list.some(c => c?.name === 'Fixed')) {
+    list.push({
+      id: 'system-fixed-category',
+      name: 'Fixed',
+      active: true,
+      flexiMode: false
+    });
+  }
+
   if (!list.some(c => c?.name === 'Credit')) {
     list.push({
       id: 'system-credit-category',
@@ -947,6 +957,7 @@ const effectiveCategories = React.useMemo(() => {
       flexiMode: false
     });
   }
+  // ... rest of the code ...
   
     // 🟢 Inject Budee In (Receivables) and Budee Out (Payables)
     if (!list.some(c => c?.name === 'Budee Out')) {
@@ -976,13 +987,18 @@ const effectiveCategories = React.useMemo(() => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
     
-    // 🟢 THE PHANTOM FIX: Force the Budget page to pull fresh data from the DB 
-  // every time it opens so it doesn't accidentally overwrite your newly pushed rollovers!
-  useEffect(() => {
-    if (onReloadSetups) {
-      onReloadSetups();
-    }
-  }, [selectedMonth, selectedYear, onReloadSetups]);
+// 🟢 THE PHANTOM FIX: Reload setups on month/year change — but NEVER while a
+// local edit's auto-save is still pending, or it will clobber the toggle.
+useEffect(() => {
+  if (onReloadSetups && !autoSaveTimeoutRef.current) {
+    onReloadSetups();
+  }
+}, [selectedMonth, selectedYear, onReloadSetups]);
+
+// 🟢 NEW: Also reload transactions when switching months to prevent stale state
+useEffect(() => {
+  reloadTransactions();
+}, [selectedMonth, selectedYear]);
 
 
   useEffect(() => {
@@ -1176,12 +1192,13 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
 
     const currentMonthIdx = MONTHS.indexOf(selectedMonth);
 
-    // 🟢 NEW: Default the boundaries to span the ENTIRE selected month!
-    let startBoundary = new Date(selectedYear, currentMonthIdx, 1);
-    startBoundary.setHours(0, 0, 0, 0);
-    
-    let endBoundary = new Date(selectedYear, currentMonthIdx + 1, 0); // Last day of the month
-    endBoundary.setHours(23, 59, 59, 999);
+     // 🟢 NEW: Default the boundaries to span from the 1st of the month to the END OF THE NEXT MONTH!
+  // This allows transactions made in the early days of the next month (before the next paycheck)
+  // to still be accounted for in the current paycheck's ledger.
+  let startBoundary = new Date(selectedYear, currentMonthIdx, 1);
+  startBoundary.setHours(0, 0, 0, 0);
+  let endBoundary = new Date(selectedYear, currentMonthIdx + 2, 0); // Last day of the NEXT month
+  endBoundary.setHours(23, 59, 59, 999);
 
     // Helper to find the specific income drop for any given tab
     const getIncomeForTab = (tabIndex: number) => {
@@ -1327,6 +1344,12 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
                 
                 let targetPeriod = determineItemPeriod({ ...item, ...linkedBiller, ...linkedInstallment }, currentPeriods, selectedMonth, selectedYear);
     
+// 🟢 GEMINI FIX: Force rollovers to the exact tab they were pushed to!
+if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod).length > 0) {
+  const rolloverTab = parseInt(Object.keys(item.amountsByPeriod)[0], 10);
+  if (!isNaN(rolloverTab)) targetPeriod = rolloverTab;
+}
+
                 // 🟢 FOOLPROOF BYPASS: If it is a manual item, strictly use its stamped data!
                 if (!linkedBiller && !linkedInstallment) {
                   // Check the amountsByPeriod stamp first (100% reliable)
@@ -3120,12 +3143,19 @@ const getFrozenCycleAmount = (account: Account): number => {
   // 🟢 Added creditOverrides to the array above
 
 
-  useEffect(() => {
+   useEffect(() => {
     return () => {
       if (autoSaveTimeoutRef.current) {
         clearTimeout(autoSaveTimeoutRef.current);
       }
     };
+  }, []);
+
+  // 🟢 NEW: Refresh the local transaction cache when any page deletes/updates transactions
+  useEffect(() => {
+    const handleTxUpdated = () => { reloadTransactions(); };
+    window.addEventListener('transactions_updated', handleTxUpdated);
+    return () => window.removeEventListener('transactions_updated', handleTxUpdated);
   }, []);
 
   const [syncSlot, setSyncSlot] = useState<HTMLElement | null>(null);
@@ -3145,15 +3175,21 @@ const getFrozenCycleAmount = (account: Account): number => {
   
 
   const handleSetupToggle = (category: string, id: string) => {
-
-
-    setSetupData(prev => ({
+  // 🟢 Use functional update to guarantee we work with the latest state
+  setSetupData(prev => {
+    const updatedCategoryItems = prev[category].map(item =>
+      item.id === id ? { ...item, included: !item.included } : item
+    );
+    return {
       ...prev,
-      [category]: prev[category].map(item => 
-        item.id === id ? { ...item, included: !item.included } : item
-      )
-    }));
-  };
+      [category]: updatedCategoryItems
+    };
+  });
+  // 🟢 FIX: Let the useEffect (which watches setupData) handle the save.
+  // Direct autoSave() call uses stale closure data and overwrites the toggle!
+  // The useEffect at line ~1195 will trigger triggerAutoSave() with the correct data.
+};
+
 
   const handleSetupUpdate = (category: string, id: string, field: keyof CategorizedSetupItem, value: any) => {
     setSetupData(prev => ({
@@ -4151,32 +4187,47 @@ const getFrozenCycleAmount = (account: Account): number => {
             const amount = parseFloat(val) || 0;
             if (amount <= 0 && catName !== 'Fixed') return;
     
-            const isBillerItem = item.isBiller || billers.some(b => b.id === item.id);
-            const linkedBiller = isBillerItem ? billers.find(b => b.id === item.id) : null;
-            const rawDue = linkedBiller?.dueDate || item.dueDay || '1';
+               const isBillerItem = item.isBiller || billers.some(b => b.id === item.id);
+                const isRolloverItem = item.isRollover === true; // 🟢 NEW: Catch rollovers!
+                const linkedBiller = isBillerItem ? billers.find(b => b.id === item.id) : null;
+                const rawDue = linkedBiller?.dueDate || item.dueDay || '1';
+                // 🟢 FRONTING MATH FOR BILLERS
+                let frontedInfo = getFrontedData(item.name);
+                const schedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
+                let isPaid = false;
+                let periodAmountPaid = 0;
+                // 🟢 ROLLOVER SETTLEMENT: Strictly match the Statement UUID in transaction notes
+if (item.isRollover) {
+  const rolloverAccountId = item.accountId;
+  const statementId = item.statementId; // 🟢 The UUID from the DB push
+
+  isPaid = transactions.some(tx => {
+    if (tx.payment_method_id !== rolloverAccountId) return false;
+    if (tx.transaction_type !== 'credit_payment') return false;
     
-                        // 🟢 FRONTING MATH FOR BILLERS
-            let frontedInfo = getFrontedData(item.name);
-            const schedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
-            let isPaid = false;
-            let periodAmountPaid = 0;
-            
-            // 🟢 BUG FIX: Prevent aggressive fuzzy-matching from auto-settling rollovers
-            if (item.isRollover) {
-              isPaid = false;
-            } else if (schedule) {
-              isPaid = checkIfPaidBySchedule('biller', item.id);
-              periodAmountPaid = schedule.amount_paid || 0;
-            } else {
-              isPaid = checkIfPaidByTransaction(item.name, amount, selectedMonth, selectedYear, selectedTiming);
-            }
+    const notes = (tx.notes || '').toLowerCase();
+    
+    // 🟢 Match by the exact Statement UUID, regardless of transaction date!
+    if (statementId && notes.includes(`statementid: ${statementId.toLowerCase()}`)) {
+      return true;
+    }
+    return false;
+  });
+
+
+} else if (schedule) {
+  isPaid = checkIfPaidBySchedule('biller', item.id);
+  periodAmountPaid = schedule.amount_paid || 0;
+} else {
+  isPaid = checkIfPaidByTransaction(item.name, amount, selectedMonth, selectedYear, selectedTiming);
+}
             
             if (frontedInfo) isPaid = false; // Force it to stay active!
 
     
             timeline.push({
-              id: item.id, name: item.name, amount, type: isBillerItem ? 'bill' : 'expense',
-              dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
+  id: item.id, name: item.name, amount, type: (isBillerItem || isRolloverItem) ? 'bill' : 'expense',
+  dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
               isPaid, isIncluded: item.included, categoryName: catName, rawItem: item, frontedInfo, // 🟢 Inject fronted state
               periodAmountPaid
             });
@@ -4323,23 +4374,49 @@ const getFrozenCycleAmount = (account: Account): number => {
         });
 
                     // 🟢 NEW: Scoop up injected 'Fixed' Rollovers so they appear on the timeline!
-            const fixedItems = processedBudgetMap[activePeriodIndex]?.['Fixed'] || [];
-            fixedItems.forEach((item: any) => {
-              if (item && item.isRollover && item.accountId === acc.id) {
-                subItems.push({ 
-                  id: item.id, 
-                  name: item.name, 
-                  amount: parseFloat(item.amountsByPeriod?.[activePeriodIndex] || item.amount) || 0, 
-                  type: 'expense',
-                  dueDate: 0,
-                  displayDueDate: '',
-                  isPaid: false, // 🟢 Forces it to stay in Upcoming!
-                  isIncluded: true,
-                  rawItem: item,
-                  frontedInfo: null
-                });
-              }
-            });
+const fixedItems = processedBudgetMap[activePeriodIndex]?.['Fixed'] || [];
+fixedItems.forEach((item: any) => {
+  if (item && item.isRollover && item.accountId === acc.id) {
+    const rolloverAmount = parseFloat(item.amountsByPeriod?.[activePeriodIndex] || item.amount) || 0;
+    
+    // 🟢 CHECK IF PAID: Look for a credit_payment on this account this month
+const rolloverIsPaid = transactions.some(tx => {
+  if (tx.payment_method_id !== acc.id) return false;
+  if (tx.transaction_type !== 'credit_payment') return false;
+  const txDate = new Date(tx.date);
+  if (txDate.getMonth() !== MONTHS.indexOf(selectedMonth) || txDate.getFullYear() !== selectedYear) return false;
+  // Match by amount (allow small tolerance)
+  return Math.abs(tx.amount) >= (rolloverAmount - TRANSACTION_AMOUNT_TOLERANCE);
+});
+
+// 🟢 DEBUG: Log what we found
+console.log('[Rollover Check]', {
+  accId: acc.id,
+  accBank: acc.bank,
+  rolloverAmount,
+  rolloverIsPaid,
+  matchingTxs: transactions.filter(tx => 
+    tx.payment_method_id === acc.id && 
+    tx.transaction_type === 'credit_payment' &&
+    new Date(tx.date).getMonth() === MONTHS.indexOf(selectedMonth) &&
+    new Date(tx.date).getFullYear() === selectedYear
+  ).map(tx => ({ name: tx.name, amount: tx.amount, date: tx.date }))
+});
+    
+    subItems.push({
+      id: item.id,
+      name: item.name,
+      amount: rolloverAmount,
+      type: 'expense',
+      dueDate: 0,
+      displayDueDate: '',
+      isPaid: rolloverIsPaid, // 🟢 Now dynamically checks for payment!
+      isIncluded: true,
+      rawItem: item,
+      frontedInfo: null
+    });
+  }
+});
 
 
                 // Budee Reimbursables on this statement
@@ -4464,53 +4541,62 @@ const getFrozenCycleAmount = (account: Account): number => {
     });
 
 
-    orphanedInst.forEach(inst => {
-      const rawDue = getInstallmentDueDay(inst); // 🟢 Uses the new visual math!
-      const isBudee = !!(inst.funding_friend_id || inst.debtor_friend_id || (inst as any).friend_user_id);
-      
-            // 🟢 FRONTING MATH
-            let frontedInfo = getFrontedData(inst.name);
-            const schedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
-            const isSchedulePaid = schedule ? schedule.status === 'paid' : false;
-            
-            let isPaid = false;
-            let periodAmountPaid = 0; // 🟢 NEW TRACKER
-      
-            if (schedule) {
-              isPaid = isSchedulePaid;
-              periodAmountPaid = schedule.amount_paid || 0; // 🟢 Extract amount paid!
-            } else {
-              isPaid = checkIfPaidByTransaction(inst.name, inst.monthlyAmount, selectedMonth, selectedYear, selectedTiming);
-            }
-            if (frontedInfo) isPaid = false; // Forces it to stay in Upcoming
-      
-            timeline.push({
-              id: inst.id, name: isBudee ? `${inst.name} (Budee)` : inst.name, amount: inst.monthlyAmount, type: 'installment',
-              dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
-              isPaid, isIncluded: !excludedInstallmentIds.has(inst.id), rawItem: inst, frontedInfo,
-              periodAmountPaid // 🟢 Push it to the card
-            });
-      
-    });
+   orphanedInst.forEach(inst => {
+  const rawDue = getInstallmentDueDay(inst);
+  const isBudee = !!(inst.funding_friend_id || inst.debtor_friend_id || (inst as any).friend_user_id);
+  let frontedInfo = getFrontedData(inst.name);
+  const schedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
+  const isSchedulePaid = schedule ? schedule.status === 'paid' : false;
+  let isPaid = false;
+  let periodAmountPaid = 0;
+  if (schedule) {
+    isPaid = isSchedulePaid;
+    periodAmountPaid = schedule.amount_paid || 0;
+  } else {
+    isPaid = checkIfPaidByTransaction(inst.name, inst.monthlyAmount, selectedMonth, selectedYear, selectedTiming);
+  }
+  if (frontedInfo) isPaid = false;
+  
+  // 🟢 FIX: Use the correct variables from THIS loop's scope (inst), not the outer loop's (item)
+  timeline.push({
+    id: inst.id,
+    name: isBudee ? `${inst.name} (Budee)` : inst.name,
+    amount: inst.monthlyAmount,
+    type: 'installment',
+    dueDate: getSafeDay(rawDue),
+    displayDueDate: getDisplayDate(rawDue),
+    isPaid,
+    isIncluded: !excludedInstallmentIds.has(inst.id),
+    rawItem: inst,
+    frontedInfo,
+    periodAmountPaid
+  });
+});
 
     return timeline.sort((a, b) => a.dueDate - b.dueDate);
     }, [processedBudgetMap, activePeriodIndex, billers, budgetInstallments, selectedMonth, selectedYear, selectedTiming, getPaymentSchedule, checkIfPaidBySchedule, checkIfPaidByTransaction, excludedInstallmentIds, creditBudgetAccounts, excludedCreditIds, creditOverrides, creditStatements]); // 🟢 ADDED creditStatements
 
 
-  
 
 
 
-  // 2. TIMELINE SPLITTERS (Must be declared AFTER sortedTimelineItems)
-  const upcomingItems = React.useMemo(() => {
-    // 🟢 Now hides cards if they hit the target!
-    return sortedTimelineItems.filter(item => !item.isPaid && !item.isTargetMet && item.type !== 'expense');
-  }, [sortedTimelineItems]);
+  // Add this debug log
+console.log('[DEBUG] sortedTimelineItems:', sortedTimelineItems.map(item => ({
+  id: item.id,
+  name: item.name,
+  type: item.type,
+  isPaid: item.isPaid,
+  isRollover: item.rawItem?.isRollover,
+  categoryName: item.categoryName
+})));
 
-  const settledItems = React.useMemo(() => {
-    // 🟢 Now catches cards that hit the target!
-    return sortedTimelineItems.filter(item => item.isPaid || item.isTargetMet || item.type === 'expense');
-  }, [sortedTimelineItems]);
+const upcomingItems = React.useMemo(() => {
+  return sortedTimelineItems.filter(item => {
+    if (item.isPaid || item.isTargetMet) return false;
+    if (item.type === 'expense' && !item.rawItem?.isRollover) return false;
+    return true;
+  });
+}, [sortedTimelineItems]);
 
 
   
@@ -5040,10 +5126,10 @@ const totalSpend = grandTotal;
 
       // ⚡ UNIVERSAL PAY ROUTER
   const handleTimelinePay = (item: TimelineNode) => {
-        // 1. STANDARD BILLERS
-        if (item.type === 'bill') {
-          // 🟢 Intercept fronted bills to launch the Reimbursement flow
-          if (item.frontedInfo) {
+          // 1. STANDARD BILLERS
+    if (item.type === 'bill') {
+      // 🟢 Intercept fronted bills to launch the Reimbursement flow
+      if (item.frontedInfo) {
             setShowBudeeCarousel({
                installment: item.rawItem,
                scheduleId: getPaymentSchedule('biller', item.id, selectedMonth, selectedYear)?.id || '',
@@ -5051,11 +5137,38 @@ const totalSpend = grandTotal;
                direction: 'reimburse', collectionAccountId: item.frontedInfo.accountId,
                frontedTxId: item.frontedInfo.txId
             });
-            return; 
-          }
-    
-          const linkedBiller = billers.find(b => b.id === item.id);
-          const paymentSchedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
+             return;
+      }
+
+      // 🟢 NEW: Intercept "Push to Budget" rollovers → route to the Credit Pay flow.
+      // These are synthetic items (no biller record, no payment schedule), so the
+      // standard biller branch below can never match them.
+      if (item.rawItem?.isRollover) {
+        const creditAcc = accounts.find(a => a.id === item.rawItem.accountId);
+        if (!creditAcc) {
+          alert('This rollover is not linked to a credit account.');
+          return;
+        }
+        setShowCreditPayModal({
+          accountId: creditAcc.id,
+          bank: creditAcc.bank,
+          totalCount: 1,
+          items: [{
+            id: item.id,
+            name: item.name,
+            amount: item.amount,
+            type: 'base',
+            isBudee: false,
+            itemIndex: 1,
+            // 🟢 Carry the statement ID from your Push to Budget payload
+            scheduleId: item.rawItem.statementId || null
+          }]
+        });
+        return;
+      }
+
+      const linkedBiller = billers.find(b => b.id === item.id);
+      const paymentSchedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
           // ... keep the rest of this block exactly as it is
     
       if (linkedBiller && paymentSchedule) {
@@ -5078,39 +5191,58 @@ const totalSpend = grandTotal;
         });
       }
     } 
-    // 2. FLEXI EXPENSES
+       // 2. FLEXI EXPENSES
     else if (item.type === 'expense') {
       setTransactionFormData({
         id: '', name: item.name, date: getTodayIso(), amount: String(item.amount), accountId: accounts[0]?.id || '', paymentScheduleId: '', transactionType: 'cash_out'
       });
       setShowTransactionModal(true);
     } 
+    // 3. CREDIT CARDS (Carousel)
     else if (item.type === 'credit') {
       const acc = item.rawItem as any;
       const carouselItems: any[] = [];
       let counter = 1;
 
+      // 🟢 DEBUG: Check if the DB actually returned the statement for this account
+      console.log('[Credit Carousel] Building for:', acc.bank, '| Acc ID:', acc.id);
+      console.log('[Credit Carousel] Loaded Statements:', creditStatements);
+
       // 1. Add unpaid Personal Share items
       if (item.subItems) {
         item.subItems.forEach(sub => {
-          if (sub.amount > 0 && !sub.isPaid) { 
-            carouselItems.push({ 
-              id: sub.id, 
-              name: sub.name, 
-              amount: sub.amount, 
-              type: sub.id.includes('-base') ? 'base' : 'installment', 
+          if (sub.amount > 0 && !sub.isPaid) {
+            const isBase = sub.id.includes('-base');
+            
+            // 🟢 LOOKUP LOGIC: Grab Statement ID for base, Schedule ID for installments
+            let targetId: string | null = null;
+            if (isBase) {
+              const statement = creditStatements.find(s => s.account_id === acc.id);
+              targetId = statement?.id || null;
+              if (!targetId) console.warn(`[Credit Carousel] No statement found in DB for account: ${acc.id}`);
+            } else {
+              const schedule = getPaymentSchedule('installment', sub.id, selectedMonth, selectedYear);
+              targetId = schedule?.id || null;
+            }
+
+            carouselItems.push({
+              id: sub.id,
+              name: sub.name,
+              amount: sub.amount,
+              type: isBase ? 'base' : 'installment',
               frontedInfo: sub.frontedInfo,
               isBudee: false,
-              itemIndex: counter++
+              itemIndex: counter++,
+              scheduleId: targetId // 🟢 INJECT THE ID HERE
             });
           }
         });
       }
-
       // 2. Add unpaid Budee items
       const reimbursableList = acc?.reimbursableItems || [];
       reimbursableList.forEach((budeeItem: any) => {
         if (budeeItem.amount > 0 && !budeeItem.isPaid) {
+          const budeeScheduleId = getPaymentSchedule('installment', budeeItem.id, selectedMonth, selectedYear)?.id || null;
           carouselItems.push({
             id: budeeItem.id,
             name: budeeItem.name,
@@ -5119,39 +5251,37 @@ const totalSpend = grandTotal;
             frontedInfo: budeeItem.frontedInfo,
             isBudee: true,
             debtorName: budeeItem.debtorName || budeeItem.friendName || 'Budee',
-            itemIndex: counter++
+            itemIndex: counter++,
+            scheduleId: budeeScheduleId
           });
         }
       });
 
-      setShowCreditPayModal({ 
-        accountId: acc.id, 
-        bank: acc.bank, 
+      // 🟢 THIS WAS MISSING — opens the carousel modal
+      setShowCreditPayModal({
+        accountId: acc.id,
+        bank: acc.bank,
         totalCount: carouselItems.length,
-        items: carouselItems 
+        items: carouselItems
       });
-    }
-
-  
-
-    
+    } // 🟢 THIS CLOSING BRACE WAS MISSING — ends the credit block
     // 4. INSTALLMENTS & BUDEE
     else if (item.type === 'installment') {
       
-            // 🟢 If they clicked "Reimburse", hijack the click and open the Reimbursement Carousel!
-            if (item.frontedInfo) {
-              setShowBudeeCarousel({
-                 installment: item.rawItem,
-                 scheduleId: getPaymentSchedule('installment', item.id, selectedMonth, selectedYear)?.id || '',
-                 budeeName: 'Your Savings',
-                 budeeId: 'self',
-                 amount: Number(item.amount) || 0,
-                 direction: 'reimburse',
-                 collectionAccountId: item.frontedInfo.accountId,
-                 frontedTxId: item.frontedInfo.txId // 🟢 Pass the ID to the modal!
-              });
-              return; 
-           }
+      // 🟢 If they clicked "Reimburse", hijack the click and open the Reimbursement Carousel!
+      if (item.frontedInfo) {
+        setShowBudeeCarousel({
+           installment: item.rawItem,
+           scheduleId: getPaymentSchedule('installment', item.id, selectedMonth, selectedYear)?.id || '',
+           budeeName: 'Your Savings',
+           budeeId: 'self',
+           amount: Number(item.amount) || 0,
+           direction: 'reimburse',
+           collectionAccountId: item.frontedInfo.accountId,
+           frontedTxId: item.frontedInfo.txId
+        });
+        return; 
+      }
 
       const inst = item.rawItem as Installment;
       const instSchedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
@@ -5165,23 +5295,20 @@ const totalSpend = grandTotal;
         const totalCollected = collectedTxs.reduce((sum, tx) => sum + Math.abs(tx.amount), 0);
         const unappliedAmount = Math.max(0, totalCollected - (instSchedule?.amount_paid || 0));
         
-        // 🟢 THIS IS THE CRITICAL LINE THAT TELLS THE MODAL WHAT TO SHOW
         const direction = inst.funding_friend_id ? 'user_owes_budee' : 'budee_owes_user';
-        
         const hasUnappliedCollection = direction === 'budee_owes_user' && unappliedAmount > 0 && !checkIfPaidBySchedule('installment', inst.id);
 
         setShowBudeeCarousel({
           installment: inst, scheduleId: instSchedule?.id || '',
           budeeName: personProfile?.name || 'Budee User', budeeId: budeeId,
           amount: isPartial && instSchedule ? Math.max(0, instSchedule.expected_amount - instSchedule.amount_paid) : inst.monthlyAmount,
-          direction, // 🟢 PASSES THE DIRECTION TO THE STATE
+          direction,
           hasUnappliedCollection,
           totalCollected: hasUnappliedCollection ? unappliedAmount : totalCollected,
           collectionAccountId: collectedTxs.length > 0 ? collectedTxs[0].payment_method_id : undefined
         });
       } else {
         const isPartial = instSchedule && checkIfPartialBySchedule('installment', inst.id);
-        // 🟢 FIX: Use the actual schedule month for the receipt name!
         const labelMonth = instSchedule ? instSchedule.month : selectedMonth;
         
         setTransactionFormData({ 
@@ -5190,7 +5317,6 @@ const totalSpend = grandTotal;
           accountId: inst.accountId || accounts[0]?.id || '', paymentScheduleId: instSchedule?.id || '', transactionType: 'payment' 
         });
         setShowTransactionModal(true);
-
       }
     }
   };
@@ -5299,13 +5425,28 @@ const totalSpend = grandTotal;
                   {currentSetup && isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleReopenSetup(currentSetup)} actionLabel="Reopen Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><RotateCcw className="w-4 h-4" /><span className="hidden sm:inline">Reopen</span></button></PinProtectedAction>)}
                   {currentSetup && !isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleArchiveSetup(currentSetup)} actionLabel="Close Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-amber-50 text-amber-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><Archive className="w-4 h-4" /><span className="hidden sm:inline">Close</span></button></PinProtectedAction>)}
                   {!isReadOnly && (
-                    <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
-                      <button onClick={(e) => e.preventDefault()} className={`flex items-center gap-2 text-white px-5 py-3 rounded-xl font-bold transition-all border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] text-sm ${getAccentClasses('bg')}`}>
-                        <Save className="w-4 h-4" />
-                        <span className="hidden sm:inline">Save</span>
-                      </button>
-                    </PinProtectedAction>
-                  )}
+  <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
+    <button onClick={(e) => e.preventDefault()} className={`flex items-center gap-2 text-white px-5 py-3 rounded-xl font-bold transition-all border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] text-sm ${getAccentClasses('bg')}`}>
+      <Save className="w-4 h-4" />
+      <span className="hidden sm:inline">Save</span>
+    </button>
+  </PinProtectedAction>
+)}
+
+{/* 🟢 NEW: Manual Refresh Button */}
+<button
+  onClick={async () => {
+    await reloadTransactions();
+    await reloadPaymentSchedules();
+    setSaveStatus('saved');
+    setTimeout(() => setSaveStatus('idle'), 2000);
+  }}
+  className="flex items-center gap-2 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
+  title="Refresh transactions from database"
+>
+  <RotateCcw className="w-4 h-4" />
+  <span className="hidden sm:inline">Refresh</span>
+</button>
                 </div>
               }
             />
@@ -6266,16 +6407,23 @@ const totalSpend = grandTotal;
             isSettled={false}
             onPay={() => handleTimelinePay(item)}
             onInfo={(subId) => handleTimelineInfo(item, subId)}
-            onToggle={() => {
-              if (item.type === 'credit') {
-                setExcludedCreditIds(prev => {
-                  const next = new Set(prev);
-                  const rawId = item.id.replace('credit-', '');
-                  const key = `${rawId}-${activePeriodIndex}`;
-                  if (next.has(key)) next.delete(key); else next.add(key);
-                  return next;
-                });
-              } else if (item.type === 'installment') {
+            onDelete={() => {
+    if (!item.rawItem?.isRollover) return;
+    setSetupData(prev => ({
+      ...prev,
+      Fixed: (prev['Fixed'] || []).filter(i => i.id !== item.id)
+    }));
+  }}
+  onToggle={() => {
+    if (item.type === 'credit') {
+      setExcludedCreditIds(prev => {
+        const next = new Set(prev);
+        const rawId = item.id.replace('credit-', '');
+        const key = `${rawId}-${activePeriodIndex}`;
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return next;
+      });
+    } else if (item.type === 'installment') {
                 setExcludedInstallmentIds(prev => {
                   const next = new Set(prev);
                   if (next.has(item.id)) next.delete(item.id); else next.add(item.id);
@@ -6652,8 +6800,13 @@ const totalSpend = grandTotal;
   <X className="w-4 h-4 text-black dark:text-white" />
 </button>
 
-            <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 mb-1">Pay {showPayModal.biller.name}</h2>
-            <p className="text-gray-500 dark:text-gray-400 text-xs mb-4">{payFormData.transactionId ? `Updating payment for ${showPayModal.schedule.month}` : `Recording payment for ${showPayModal.schedule.month}`}</p>
+           <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 mb-1">Pay {showPayModal.biller.name}</h2>
+                <p className="text-gray-500 dark:text-gray-400 text-xs mb-1">{payFormData.transactionId ? `Updating payment for ${showPayModal.schedule.month}` : `Recording payment for ${showPayModal.schedule.month}`}</p>
+                {showPayModal.schedule.id && (
+                    <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mb-4 break-all">
+                        Schedule ID: {showPayModal.schedule.id}
+                    </p>
+                )}
             <form onSubmit={handlePaySubmit} className="space-y-4">
               <div>
                 <label className="block text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1">Amount</label>
@@ -6730,14 +6883,19 @@ const totalSpend = grandTotal;
           <div className="bg-white dark:bg-gray-900 border-4 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] rounded-2xl w-full max-w-sm p-6 relative transition-colors">
             <button onClick={() => setShowTransactionModal(false)} className="absolute right-4 top-4 p-1.5 hover:bg-gray-100 rounded-full transition-colors"><X className="w-5 h-5 text-gray-400" /></button>
             {/* 🟢 UPDATED: Stacked Modal Header with Item Name */}
-            <div className="mb-4 pr-6">
-              <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-none">
-                {transactionFormData.id ? 'Edit Payment' : 'Record Payment'}
-              </h2>
-              <p className="text-[10px] font-black text-gray-500 uppercase tracking-widest mt-1.5 truncate">
-                {transactionFormData.name || 'Transaction'}
-              </p>
-            </div>
+             <div className="mb-4 pr-6">
+                    <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-none">
+                        {transactionFormData.id ? 'Edit Payment' : 'Record Payment'}
+                    </h2>
+                    <p className="text-[10px] font-black text-gray-500 uppercase tracking-widest mt-1.5 truncate">
+                        {transactionFormData.name || 'Transaction'}
+                    </p>
+                    {transactionFormData.paymentScheduleId && (
+                        <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mt-1 break-all">
+                            Schedule ID: {transactionFormData.paymentScheduleId}
+                        </p>
+                    )}
+                </div>
             <form onSubmit={handleTransactionSubmit} className="space-y-4">
               <div>
                 <label className="block text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1">Amount</label>
@@ -7390,8 +7548,13 @@ const totalSpend = grandTotal;
     </div>
 
                     <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-tight mb-1">{isItemFronted ? 'Pay Back Savings' : item.name}</h2>
-                    <p className="text-gray-500 dark:text-gray-400 text-xs font-bold uppercase tracking-widest">{isItemFronted ? `For ${item.name} (${showCreditPayModal.bank})` : showCreditPayModal.bank}</p>
-                  </div>
+        <p className="text-gray-500 dark:text-gray-400 text-xs font-bold uppercase tracking-widest">{isItemFronted ? `For ${item.name} (${showCreditPayModal.bank})` : showCreditPayModal.bank}</p>
+        {item.scheduleId && (
+          <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mt-1 break-all">
+            {item.type === 'base' ? 'Statement ID' : 'Schedule ID'}: {item.scheduleId}
+          </p>
+        )}
+      </div>
 
                   {isItemFronted ? (
                     // 🟢 REIMBURSEMENT FORM
@@ -7499,7 +7662,6 @@ const totalSpend = grandTotal;
                             if (debitError) throw debitError;
 
                             const targetStatementPeriod = `${selectedYear}-${String(MONTHS.indexOf(selectedMonth) + 1).padStart(2, '0')}`;
-
 const { data: creditTx, error: creditError } = await createTransaction({
   name: `${showCreditPayModal.bank} Payment - ${item.name}`,
   amount: -Math.abs(amount),
@@ -7507,7 +7669,8 @@ const { data: creditTx, error: creditError } = await createTransaction({
   payment_method_id: showCreditPayModal.accountId,
   transaction_type: 'credit_payment',
   related_transaction_id: debitTx?.id,
-  notes: `Statement: ${targetStatementPeriod} | Budget Timing: ${selectedTiming}`
+  // 🟢 FIX: Stamp the actual Statement UUID so settlement is bulletproof!
+  notes: `StatementID: ${item.scheduleId} | Statement: ${targetStatementPeriod} | Budget Timing: ${selectedTiming}`
 } as any);
 
 
@@ -8629,20 +8792,20 @@ const { data: creditTx, error: creditError } = await createTransaction({
                             show: true,
                             title: 'Delete Transaction',
                             message: `Are you sure you want to delete "${selectedTx.name}"? This cannot be undone.`,
-                            onConfirm: async () => {
-                              setConfirmModal(prev => ({ ...prev, show: false }));
-                              try {
-                                const { error } = await deleteTransactionAndRevertSchedule(selectedTx.id);
-                                if (error) throw error;
-                                
-                                // Force the app to refresh the data
-                                window.dispatchEvent(new Event('transactions_updated'));
-                                setSelectedTx(null);
-                              } catch (error) {
-                                console.error('Error deleting transaction:', error);
-                                alert('Failed to delete transaction.');
-                              }
-                            }
+                               onConfirm: async () => {
+                setConfirmModal(prev => ({ ...prev, show: false }));
+                try {
+                  // 🟢 FIX: Delete the payment + credit_payment pair, then refresh local state
+                  await handleDeleteTransactionPair(selectedTx.id);
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  if (onTransactionDeleted) onTransactionDeleted();
+                  setSelectedTx(null);
+                } catch (error) {
+                  console.error('Error deleting transaction:', error);
+                  alert('Failed to delete transaction.');
+                }
+              }
                           });
                         }}
                         className="flex-1 flex items-center justify-center gap-2 py-3 bg-red-400 hover:bg-red-500 text-black font-black uppercase tracking-wider text-xs rounded-xl border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"

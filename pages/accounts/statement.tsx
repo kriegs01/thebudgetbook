@@ -60,41 +60,74 @@ const [showReviewModal, setShowReviewModal] = useState(false);
   const [isLedgerOpen, setIsLedgerOpen] = useState(false);
   
   // 🟢 NEW: Card Payment & Edit States
-  const [showCardPaymentModal, setShowCardPaymentModal] = useState(false);
-  const [cardPaymentForm, setCardPaymentForm] = useState({ name: '', amount: '', date: getTodayIso(), notes: '' });
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  
-  const [showEditTxModal, setShowEditTxModal] = useState(false);
-  const [editingTx, setEditingTx] = useState<any>(null);
-  const [editTxForm, setEditTxForm] = useState({ name: '', amount: '', date: '' });
+const [showCardPaymentModal, setShowCardPaymentModal] = useState(false);
+const [cardPaymentForm, setCardPaymentForm] = useState({
+  name: '', amount: '', date: getTodayIso(), notes: '', sourceAccountId: ''
+});
+const [isSubmitting, setIsSubmitting] = useState(false);
+const [showEditTxModal, setShowEditTxModal] = useState(false);
+const [editingTx, setEditingTx] = useState<any>(null);
+const [editTxForm, setEditTxForm] = useState({ name: '', amount: '', date: '' });
 
-  // 🟢 NEW: Submission Handlers
-  const handleCardPaymentSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!account) return;
-    const amountValue = Math.abs(parseFloat(cardPaymentForm.amount || '0'));
-    if (isNaN(amountValue) || amountValue <= 0) return;
+const handleCardPaymentSubmit = async (e: React.FormEvent) => {
+  e.preventDefault();
+  if (!account || !selectedCycle) return;
+  const amountValue = Math.abs(parseFloat(cardPaymentForm.amount || '0'));
+  if (isNaN(amountValue) || amountValue <= 0) return;
+  if (!cardPaymentForm.sourceAccountId) {
+    alert('Please select a source account to draw the cash from.');
+    return;
+  }
+  setIsSubmitting(true);
+  try {
+    // 🟢 Stamp the period of the statement currently on screen
+    const statementPeriod = `${selectedCycle.targetYear}-${String(monthNames.indexOf(selectedCycle.targetMonth) + 1).padStart(2, '0')}`;
+    const userNotes = cardPaymentForm.notes.trim();
+    const finalNotes = userNotes
+      ? `${userNotes} | Statement: ${statementPeriod}`
+      : `Statement: ${statementPeriod}`;
+    const displayName = cardPaymentForm.name.trim() || 'Credit Card Payment';
+    const txDate = combineDateWithCurrentTime(cardPaymentForm.date);
 
-    setIsSubmitting(true);
-    try {
-      const { error } = await createTransaction({
-        name: cardPaymentForm.name.trim() || 'Credit Card Payment',
-        date: combineDateWithCurrentTime(cardPaymentForm.date),
-        amount: -amountValue,
-        payment_method_id: account.id,
-        transaction_type: 'credit_payment',
-        notes: cardPaymentForm.notes.trim() || null
+    // 🟢 1. DEBIT TWIN — money leaves the source account (type: 'payment', NOT 'withdrawal')
+    let debitTxId: string | null = null;
+    if (cardPaymentForm.sourceAccountId !== account.id) {
+      const { data: debitTx, error: debitError } = await createTransaction({
+        name: displayName,
+        date: txDate,
+        amount: amountValue,                 // positive = outflow from debit account
+        payment_method_id: cardPaymentForm.sourceAccountId,
+        transaction_type: 'payment',         // ✅ valid enum value
+        notes: finalNotes
       } as any);
-      if (error) throw error;
-      if (onRefreshData) await onRefreshData();
-      setShowCardPaymentModal(false);
-      setCardPaymentForm({ name: '', amount: '', date: getTodayIso(), notes: '' });
-    } catch (error) {
-      alert('Failed to record credit card payment');
-    } finally {
-      setIsSubmitting(false);
+      if (debitError) throw debitError;
+      debitTxId = debitTx?.id || null;
     }
-  };
+
+    // 🟢 2. CREDIT TWIN — reduces the card balance, linked to the debit
+    const { error: creditError } = await createTransaction({
+      name: displayName,
+      date: txDate,
+      amount: -amountValue,                  // negative = balance reduction
+      payment_method_id: account.id,
+      transaction_type: 'credit_payment',
+      related_transaction_id: debitTxId,     // ✅ links the pair for dual-delete
+      notes: finalNotes
+    } as any);
+    if (creditError) throw creditError;
+
+    if (onRefreshData) await onRefreshData();
+    setShowCardPaymentModal(false);
+    setCardPaymentForm({ name: '', amount: '', date: getTodayIso(), notes: '', sourceAccountId: '' });
+  } catch (error: any) {
+    console.error('Payment failed:', error);
+    alert('Failed to record credit card payment: ' + (error?.message || error?.code || 'unknown'));
+  } finally {
+    setIsSubmitting(false);
+  }
+};
+
+
 
   const handleEditTxSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -688,53 +721,103 @@ const [showAllCyclesModal, setShowAllCyclesModal] = useState(false);
 
 
   // 🟢 Break down the statement math exactly like a real bank
-  const previousBalance = selectedCycle?.startingBalance ?? 0;
-  const newCharges = selectedCycle?.newChargesTotal ?? 0;
-  const totalPayments = selectedCycle?.paymentsTotal ?? 0;
-  const statementBalance = selectedCycle?.endingBalance ?? 0;
+const previousBalance = selectedCycle?.startingBalance ?? 0;
+const newCharges = selectedCycle?.newChargesTotal ?? 0;
+const statementBalance = selectedCycle?.endingBalance ?? 0;
 
-  // 🟢 Extract and sort transactions chronologically (Oldest to Newest)
-  const currentTxs = selectedCycle ? [
-    // 1. The Rollover Balance is ALWAYS first (Beginning of cycle), but only if > 0
-    ...(selectedCycle.personalBreakdown.unpaidRollover > 0 ? [{
-      id: 'rollover-item',
-      name: 'Previous Statement Balance',
-      date: selectedCycle.cycleStart.toISOString(),
-      amount: selectedCycle.personalBreakdown.unpaidRollover,
-      transaction_type: 'rollover'
-    }] : []),
+// 🟢 AUTHORITATIVE PAYMENT ROUTER: Tag-first, date-fallback, fully deduped
+const cycleStatementPeriod = selectedCycle 
+  ? `${selectedCycle.targetYear}-${String(monthNames.indexOf(selectedCycle.targetMonth) + 1).padStart(2, '0')}`
+  : '';
+const cycleStartMs = selectedCycle ? new Date(selectedCycle.cycleStart).setHours(0, 0, 0, 0) : 0;
+const cycleEndMs = selectedCycle ? new Date(selectedCycle.cycleEnd).setHours(23, 59, 59, 999) : 0;
+
+// Build the authoritative payment list from RAW transactions
+const authoritativePayments = (transactions || [])
+  .filter(tx => {
+    if (tx.payment_method_id !== account.id) return false;
+    if (tx.transaction_type !== 'credit_payment') return false;
     
-    // 2. Combine all other items and sort them by date
-    ...[
-      ...selectedCycle.personalBreakdown.swipes,
-      // THE FAILSAFE: Explicitly block future installments from past cycles
-      ...selectedCycle.personalBreakdown.activeInstallments
-        .filter((inst: any) => {
-          if (!inst.start_date) return true;
+    const notes = (tx.notes || '').toLowerCase();
+    
+    // Route 1: If tagged, it belongs ONLY to the cycle its tag names
+    if (notes.includes('statement:')) {
+      const periodInNotes = notes.split('statement:')[1]?.split('|')[0]?.trim();
+      return periodInNotes === cycleStatementPeriod;
+    }
+    
+    // Route 2: If untagged, fall back to date-based routing
+    const txDate = new Date(tx.date).getTime();
+    return txDate >= cycleStartMs && txDate <= cycleEndMs;
+  })
+  .map(tx => ({
+    ...tx,
+    amount: -Math.abs(tx.amount),
+    transaction_type: 'payment' as const
+  }));
 
-          const instStart = new Date(inst.start_date);
-          instStart.setHours(0, 0, 0, 0);
+// Calculate the TRUE payments total
+const truePaymentsTotal = authoritativePayments.reduce((sum, tx) => sum + Math.abs(tx.amount || 0), 0);
 
-          // Calculate a safe cycle end boundary (Cycle Start + ~31 days)
-          const safeCycleEnd = new Date(selectedCycle.cycleStart);
-          safeCycleEnd.setDate(safeCycleEnd.getDate() + 31);
-          safeCycleEnd.setHours(23, 59, 59, 999);
-
-          // If the installment starts after this cycle's maximum possible end date, drop it.
-          return instStart <= safeCycleEnd;
-        })
-        .map((i: any) => ({ ...i, transaction_type: 'installment' })),
-      ...selectedCycle.budeeBreakdown.map(b => ({ ...b, name: `Budee: ${b.name}`, transaction_type: 'budee' })),
-      ...selectedCycle.payments.map(p => ({ ...p, amount: -p.amount, transaction_type: 'payment' }))
-    ].sort((a, b) => {
-      // If an item has no specific date (like fixed monthly installments), 
-      // we default it to the very start of the cycle right after the rollover!
-      const dateA = a.date ? new Date(a.date).getTime() : selectedCycle.cycleStart.getTime();
-      const dateB = b.date ? new Date(b.date).getTime() : selectedCycle.cycleStart.getTime();
-      
-      return dateA - dateB; // Sort ascending (Oldest first)
+// 🟢 Extract and sort transactions chronologically (Oldest to Newest)
+const currentTxs = selectedCycle ? [
+  // 1. The Rollover Balance is ALWAYS first (Beginning of cycle), but only if > 0
+  ...(selectedCycle.personalBreakdown.unpaidRollover > 0 ? [{
+    id: 'rollover-item',
+    name: 'Previous Statement Balance',
+    date: selectedCycle.cycleStart.toISOString(),
+    amount: selectedCycle.personalBreakdown.unpaidRollover,
+    transaction_type: 'rollover'
+  }] : []),
+  // 2. Combine all other items and sort them by date
+  ...[
+    ...selectedCycle.personalBreakdown.swipes,
+    // THE FAILSAFE: Explicitly block future installments from past cycles
+    ...selectedCycle.personalBreakdown.activeInstallments
+    .filter((inst: any) => {
+      if (!inst.start_date) return true;
+      const instStart = new Date(inst.start_date);
+      instStart.setHours(0, 0, 0, 0);
+      const safeCycleEnd = new Date(selectedCycle.cycleStart);
+      safeCycleEnd.setDate(safeCycleEnd.getDate() + 31);
+      safeCycleEnd.setHours(23, 59, 59, 999);
+      return instStart <= safeCycleEnd;
     })
-  ] : [];
+    .map((i: any) => ({ ...i, transaction_type: 'installment' })),
+    ...selectedCycle.budeeBreakdown.map(b => ({ ...b, name: `Budee: ${b.name}`, transaction_type: 'budee' })),
+    // 🟢 USE THE AUTHORITATIVE PAYMENT LIST (not the engine's date-based list)
+    ...authoritativePayments
+  ].sort((a, b) => {
+    const dateA = a.date ? new Date(a.date).getTime() : selectedCycle.cycleStart.getTime();
+    const dateB = b.date ? new Date(b.date).getTime() : selectedCycle.cycleStart.getTime();
+    return dateA - dateB;
+  })
+] : [];
+
+
+
+// 🟢 DEBUG: Check if tagged payments are being found
+const taggedPayments = (transactions || []).filter(tx => {
+  if (tx.payment_method_id !== account.id) return false;
+  if (tx.transaction_type !== 'credit_payment') return false;
+  const notes = (tx.notes || '').toLowerCase();
+  const statementPeriod = `${selectedCycle.targetYear}-${String(monthNames.indexOf(selectedCycle.targetMonth) + 1).padStart(2, '0')}`;
+  const hasTag = notes.includes(`statement: ${statementPeriod}`);
+  if (hasTag) {
+    console.log('[Statement Debug] Found tagged payment:', {
+      txName: tx.name,
+      txDate: tx.date,
+      notes: tx.notes,
+      statementPeriod,
+      targetMonth: selectedCycle.targetMonth,
+      targetYear: selectedCycle.targetYear
+    });
+  }
+  return hasTag;
+});
+
+console.log('[Statement Debug] Tagged payments for this cycle:', taggedPayments.length);
+
 
   const groupedCurrentTxs = groupBNPLTransactions(currentTxs as any, installments).map(item => {
     if (item.isGroup && item.parentInstallment) {
@@ -923,8 +1006,7 @@ const [showAllCyclesModal, setShowAllCyclesModal] = useState(false);
                 </div>
                 <div>
                   <p className="mb-1 text-xs font-medium text-gray-400 transition-colors dark:text-gray-500">Payments</p>
-                  <p className="text-lg font-bold text-green-600 transition-colors dark:text-green-400">{totalPayments > 0 ? '-' : ''}{formatCurrency(totalPayments)}</p>
-                </div>
+<p className="text-lg font-bold text-green-600 transition-colors dark:text-green-400">{truePaymentsTotal > 0 ? '-' : ''}{formatCurrency(truePaymentsTotal)}</p>                </div>
                 <div>
                   <p className="mb-1 text-xs font-medium text-gray-400 transition-colors dark:text-gray-500">Credit Limit</p>
                   <p className="text-lg font-bold text-gray-900 transition-colors dark:text-gray-100">{formatCurrency(account.creditLimit ?? 0)}</p>
@@ -1476,11 +1558,26 @@ const [showAllCyclesModal, setShowAllCyclesModal] = useState(false);
                   <input value={cardPaymentForm.name} onChange={e => setCardPaymentForm({...cardPaymentForm, name: e.target.value})} placeholder="Optional" className="w-full rounded-xl border-[3px] border-black bg-white p-3 font-bold text-xs outline-none transition-colors dark:bg-gray-800 dark:text-gray-100" />
                 </div>
               </div>
-              <div className="pt-2">
-                <button type="submit" disabled={isSubmitting} className="w-full rounded-xl border-[3px] border-black bg-teal-500 py-3.5 font-black text-white shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] uppercase tracking-widest text-xs transition-all hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-none disabled:opacity-50">
-                  {isSubmitting ? 'Processing...' : 'Record Payment'}
-                </button>
-              </div>
+              <div>
+  <label className="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1.5">Source Account</label>
+  <select 
+    value={cardPaymentForm.sourceAccountId} 
+    onChange={e => setCardPaymentForm({...cardPaymentForm, sourceAccountId: e.target.value})}
+    required
+    className="w-full rounded-xl border-[3px] border-black bg-white p-3 font-bold text-xs outline-none transition-colors dark:bg-gray-800 dark:text-gray-100"
+  >
+    <option value="">Select Account...</option>
+    {accounts.filter(a => a.type === 'Debit').map(acc => (
+      <option key={acc.id} value={acc.id}>{acc.bank} ({acc.classification})</option>
+    ))}
+  </select>
+</div>
+
+<div className="pt-2">
+  <button type="submit" disabled={isSubmitting} className="w-full rounded-xl border-[3px] border-black bg-teal-500 py-3.5 font-black text-white shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] uppercase tracking-widest text-xs transition-all hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-none disabled:opacity-50">
+    {isSubmitting ? 'Processing...' : 'Record Payment'}
+  </button>
+</div>
             </form>
           </div>
         </div>,

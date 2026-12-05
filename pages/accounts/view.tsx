@@ -135,7 +135,7 @@ const [rolloverPrompt, setRolloverPrompt] = useState<{
   const [loanForm, setLoanForm] = useState({ what: '', amount: '', date: getTodayIso(), personName: '' });
   const [cashInForm, setCashInForm] = useState({ amount: '', date: getTodayIso(), notes: '', personName: '' });
   const [loanPaymentForm, setLoanPaymentForm] = useState({ amount: '', date: getTodayIso() });
-  const [cardPaymentForm, setCardPaymentForm] = useState({ name: '', amount: '', date: getTodayIso(), notes: '' });
+  const [cardPaymentForm, setCardPaymentForm] = useState({ name: '', amount: '', date: getTodayIso(), notes: '', sourceAccountId: '' });
   const [people, setPeople] = useState<SupabasePerson[]>([]);
 
   // Raw Supabase transactions (used for credit utilization calculation)
