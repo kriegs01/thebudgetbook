@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { SavedBudgetSetup } from '../types';
+import { calculatePaycheckDebitSpend, findPaycheckIncomeForTab, getPaycheckDateWindow, getUserTransactions } from '../utils/paycheckCalculations';
 import { ArrowRight, Archive, RotateCcw, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -18,6 +19,7 @@ interface BudgetSetupsListProps {
   // 🟢 ADD THESE:
   transactions?: any[];
   accounts?: any[];
+  userId?: string;
 }
 
 export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
@@ -32,7 +34,8 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
   archiveSubmitting,
   // 🟢 DESTRUCTURE THEM HERE:
   transactions = [],
-  accounts = []
+  accounts = [],
+  userId
 }) => {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -157,83 +160,66 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
                       
                       const actualStr = specificSetup.data?._actualSalaryByPeriod?.[tabNum] ?? specificSetup.data?._actualSalary;
                       const projectedStr = specificSetup.data?._projectedSalaryByPeriod?.[tabNum] ?? specificSetup.data?._projectedSalary;
-                      
-                      const actualValue = actualStr && String(actualStr).trim() !== '' ? parseFloat(String(actualStr)) : null;
-                      const incomeToUse = actualValue !== null && !isNaN(actualValue) ? actualValue : parseFloat(String(projectedStr || '0'));
 
-                      const hasLiveIncome = actualValue !== null && actualValue > 0;
+                      const actualValueRaw = actualStr && String(actualStr).trim() !== ''
+                        ? parseFloat(String(actualStr))
+                        : null;
+                      const actualValue = actualValueRaw !== null && !Number.isNaN(actualValueRaw)
+                        ? Math.abs(actualValueRaw)
+                        : null;
+
+                      const userTransactions = getUserTransactions(transactions || [], userId);
+                      const scheduledStart = new Date(yearToUse, monthIdx, tabNum === 1 ? 1 : 16);
+                      scheduledStart.setHours(0, 0, 0, 0);
+                      const scheduledEnd = new Date(yearToUse, monthIdx, tabNum === 1 ? 15 : new Date(yearToUse, monthIdx + 1, 0).getDate());
+                      scheduledEnd.setHours(23, 59, 59, 999);
+
+                      const tabIncomes = findPaycheckIncomeForTab(
+                        userTransactions,
+                        monthToUse,
+                        yearToUse,
+                        tabNum,
+                        scheduledStart,
+                        scheduledEnd,
+                        userId
+                      );
+                      const transactionIncome = tabIncomes.reduce(
+                        (sum, tx) => sum + Math.abs(Number.parseFloat(String(tx.amount ?? 0)) || 0),
+                        0
+                      );
+
+                      const incomeToUse = transactionIncome > 0
+                        ? transactionIncome
+                        : (actualValue !== null ? actualValue : parseFloat(String(projectedStr || '0')));
+
+                      const hasLiveIncome = tabIncomes.length > 0 || (actualValue !== null && actualValue > 0);
                       let spent = 0;
 
                       if (hasLiveIncome) {
-                        // 🟢 2. IDENTIFY EXACT INCOMES (Strictly using notes or explicit tab index)
-                        const getIncomesForTab = (targetTabNum: number) => {
-                          const pName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][targetTabNum - 1] 
-                            ? `${['First', 'Second', 'Third', 'Fourth', 'Fifth'][targetTabNum - 1]} Paycheck` 
-                            : `Paycheck ${targetTabNum}`;
-                          const targetLabel = `Income - ${monthToUse} (${pName})`;
-                          const legacyLabel = targetTabNum === 1 ? '1/2' : '2/2';
-                          
-                          return (transactions || []).filter(tx => {
-                            if (tx.transaction_type !== 'income') return false;
-                            const txDate = new Date(tx.date);
-                            if (txDate.getMonth() !== monthIdx || txDate.getFullYear() !== yearToUse) return false;
-                            
-                            const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
-                            const nameLower = (tx.name || '').trim().toLowerCase();
-                            const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income';
+                        let startBoundary = tabIncomes.length > 0
+                          ? new Date(tabIncomes[0].date)
+                          : new Date(scheduledStart);
+                        startBoundary.setHours(0, 0, 0, 0);
 
-                            if (!isPrimaryIncome) return false;
-                            if (isTaggedIncome) return tx.notes === targetLabel || tx.notes?.includes(`- ${legacyLabel}`);
-                            
-                            // 🟢 THE FIX: Eliminated date math. If untagged, strictly use your getPeriodIndex logic!
-                            const txDay = txDate.getDate();
-                            const fallbackIndex = txDay <= 15 ? 1 : 2;
-                            return fallbackIndex === targetTabNum;
-                            
-                          }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-                        };
+                        const { endBoundary } = getPaycheckDateWindow(
+                          userTransactions,
+                          startBoundary,
+                          userId
+                        );
 
+                        spent = calculatePaycheckDebitSpend(
+                          userTransactions,
+                          accounts || [],
+                          startBoundary,
+                          endBoundary,
+                          userId
+                        );
+                      } else {
+                        // Planning mode: retain the saved budget allocation until
+                        // a real paycheck income has been recorded.
+                        spent = specificSetup.data?._periodTotals?.[tabNum] ?? specificSetup.totalAmount ?? 0;
+                      }
 
-                      
-                                              const tabIncomes = getIncomesForTab(tabNum);
-                                              const nextIncomes = getIncomesForTab(tabNum + 1);
-                      
-                                              // 🟢 2. SET DYNAMIC BOUNDARIES
-                                              let startBoundary = new Date(yearToUse, monthIdx, tabNum === 1 ? 1 : 16);
-                                              startBoundary.setHours(0, 0, 0, 0);
-                                              if (tabIncomes.length > 0) {
-                                                startBoundary = new Date(tabIncomes[0].date);
-                                                startBoundary.setHours(0, 0, 0, 0);
-                                              }
-                      
-                                              let endBoundary = new Date(yearToUse, monthIdx + 1, 0);
-                                              endBoundary.setHours(23, 59, 59, 999);
-                                              if (nextIncomes.length > 0) {
-                                                endBoundary = new Date(nextIncomes[0].date);
-                                                endBoundary.setHours(0, 0, 0, 0);
-                                                endBoundary = new Date(endBoundary.getTime() - 1);
-                                              }
-                                              
-                                              // 🟢 3. CALCULATE LIVE SPENT (Mirrors dailyLedger identically)
-                                              spent = (transactions || []).filter(tx => {
-                                                const txDate = new Date(tx.date);
-                                                if (txDate < startBoundary || txDate > endBoundary) return false;
-                                                
-                                                const isIncome = tx.transaction_type === 'income' || tx.transaction_type === 'cash_in';
-                                                const isExpense = !isIncome && tx.amount > 0 && tx.notes !== 'VAULT_STASH';
-                                                if (!isExpense) return false;
-                                                
-                                                const linkedAccount = accounts?.find(a => a.id === tx.payment_method_id);
-                                                const isCreditPurchase = linkedAccount && (linkedAccount.type === 'Credit' || linkedAccount.classification === 'Credit Card');
-                                                
-                                                return !isCreditPurchase; // Excludes credit swipes, but INCLUDES budget outflows like credit payments!
-                                              }).reduce((sum, tx) => sum + Math.abs(parseFloat(tx.amount as any) || 0), 0);
-                                               
-                                            } else {
-                                              // ⚪ PATH C: Planning Mode (Using ?? ensures 0 doesn't steal Grand Total)
-                                              spent = specificSetup.data?._periodTotals?.[tabNum] ?? specificSetup.totalAmount ?? 0;
-                                            }
-                      
                                             const remaining = incomeToUse - spent;
                       
 

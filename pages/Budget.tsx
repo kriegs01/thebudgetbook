@@ -29,6 +29,7 @@ import { fetchPaySchedules } from '../src/services/payScheduleService';
 import { SandboxView } from '../src/components/SandboxView';
 import { processBudeeTransaction } from '../src/services/budeeService';
 import { determineItemPeriod } from '../src/utils/budgetEngine';
+import { findPaycheckIncomeForTab, getPaycheckDateWindow, getUserTransactions, isPrimaryPaycheckIncome } from '../src/utils/paycheckCalculations';
 import { processCreditAccount } from '../src/utils/statementAggregator';
 import { generateCreditBuckets, getBucketForMonth } from '../src/utils/bucketEngine';
 import { getCreditStatementTotal } from '../src//utils/creditEngines/creditEngineRouter';
@@ -810,6 +811,7 @@ console.log("Budget Setup Categories:", (categories || []).map(c => c?.name));
 
 const { getAccentClasses } = useTheme();
 const { userProfile: authProfile } = useAuth();
+const currentUserId = authProfile?.user_id || userProfile?.user_id || authProfile?.id || userProfile?.id;
 
 const isMobile = useMediaQuery('(max-width: 767px)');
 const [view, setView] = useState<'summary' | 'setup'>('summary');
@@ -1191,71 +1193,44 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
     if (!transactions || transactions.length === 0) return [];
 
     const currentMonthIdx = MONTHS.indexOf(selectedMonth);
+    const userTransactions = getUserTransactions(transactions, currentUserId);
 
-     // 🟢 NEW: Default the boundaries to span from the 1st of the month to the END OF THE NEXT MONTH!
-  // This allows transactions made in the early days of the next month (before the next paycheck)
-  // to still be accounted for in the current paycheck's ledger.
-  let startBoundary = new Date(selectedYear, currentMonthIdx, 1);
-  startBoundary.setHours(0, 0, 0, 0);
-  let endBoundary = new Date(selectedYear, currentMonthIdx + 2, 0); // Last day of the NEXT month
-  endBoundary.setHours(23, 59, 59, 999);
+    // The scheduled dates are only a fallback until the actual paycheck income
+    // is recorded. Once recorded, the actual income date anchors the period.
+    const scheduledPeriod = currentPeriods[activePeriodIndex - 1];
+    let startBoundary = new Date(
+      scheduledPeriod?.startDate || new Date(selectedYear, currentMonthIdx, 1)
+    );
+    startBoundary.setHours(0, 0, 0, 0);
 
-    // Helper to find the specific income drop for any given tab
-    const getIncomeForTab = (tabIndex: number) => {
-      const pName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][tabIndex - 1] 
-        ? `${['First', 'Second', 'Third', 'Fourth', 'Fifth'][tabIndex - 1]} Paycheck` 
-        : `Paycheck ${tabIndex}`;
-      const targetLabel = `Income - ${selectedMonth} (${pName})`;
-      const legacyLabel = tabIndex === 1 ? '1/2' : '2/2';
-      
-      const tabBoundaryStart = new Date(currentPeriods[tabIndex - 1]?.startDate || startBoundary);
-      tabBoundaryStart.setHours(0,0,0,0);
-      const tabBoundaryEnd = new Date(currentPeriods[tabIndex - 1]?.endDate || endBoundary);
-      tabBoundaryEnd.setHours(23,59,59,999);
+    const scheduledEnd = new Date(
+      scheduledPeriod?.endDate || new Date(selectedYear, currentMonthIdx + 1, 0)
+    );
+    scheduledEnd.setHours(23, 59, 59, 999);
 
-      return transactions.filter(tx => {
-        const txDate = new Date(tx.date);
-        if (txDate.getFullYear() !== selectedYear || txDate.getMonth() !== currentMonthIdx) return false;
+    const currentTabIncomes = findPaycheckIncomeForTab(
+      userTransactions,
+      selectedMonth,
+      selectedYear,
+      activePeriodIndex,
+      startBoundary,
+      scheduledEnd,
+      currentUserId
+    );
 
-        const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
-        const nameLower = (tx.name || '').trim().toLowerCase();
-        
-        const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income' || tx.transaction_type === 'income';
-
-        if (!isPrimaryIncome) return false;
-
-        if (isTaggedIncome) {
-          return tx.notes === targetLabel || tx.notes.includes(`- ${legacyLabel}`);
-        }
-        
-        return txDate >= tabBoundaryStart && txDate <= tabBoundaryEnd;
-      }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    };
-
-    // 1. Anchor the START date to the exact day the current income arrived
-    const currentTabIncomes = getIncomeForTab(activePeriodIndex);
     if (currentTabIncomes.length > 0) {
       startBoundary = new Date(currentTabIncomes[0].date);
-      startBoundary.setHours(0, 0, 0, 0); 
-    } else if (currentPeriods[activePeriodIndex - 1]) {
-      // Fallback if no income logged yet: use the scheduled start date
-      startBoundary = new Date(currentPeriods[activePeriodIndex - 1].startDate);
       startBoundary.setHours(0, 0, 0, 0);
     }
 
-    // 2. 🟢 THE FIX: Only cut the END date short if the NEXT income has actually arrived!
-    if (activePeriodIndex < currentPeriods.length) {
-      const nextTabIncomes = getIncomeForTab(activePeriodIndex + 1);
-      if (nextTabIncomes.length > 0) {
-        endBoundary = new Date(nextTabIncomes[0].date);
-        endBoundary.setHours(0, 0, 0, 0);
-        endBoundary = new Date(endBoundary.getTime() - 1); 
-      }
-      // If nextTabIncomes is empty, endBoundary stays at the end of the month!
-    }
+    const { endBoundary } = getPaycheckDateWindow(
+      userTransactions,
+      startBoundary,
+      currentUserId
+    );
 
     // 3. Filter transactions strictly within these dynamic boundaries
-    const periodTransactions = transactions.filter(tx => {
+    const periodTransactions = userTransactions.filter(tx => {
       const txDate = new Date(tx.date);
       return txDate >= startBoundary && txDate <= endBoundary;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -1311,7 +1286,7 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
       }
   
       return Object.values(groups).sort((a, b) => b.date.getTime() - a.date.getTime());
-    }, [transactions, activePeriodIndex, currentPeriods, accounts, selectedMonth, selectedYear]);
+    }, [transactions, activePeriodIndex, currentPeriods, accounts, selectedMonth, selectedYear, currentUserId]);
   
 
    
@@ -3123,7 +3098,7 @@ const getFrozenCycleAmount = (account: Account): number => {
         }
     
     
-  }, [view, setupData, projectedSalary, actualSalary, projectedSalaryByPeriod, actualSalaryByPeriod, selectedMonth, selectedYear, selectedTiming, savedSetups, excludedInstallmentIds, excludedWalletIds, excludedCreditIds, wallets, getStashAggregates, onReloadSetups, installments, getPaymentSchedule, shouldShowInstallment, transactions, creditBudgetAccounts, currentPeriods, billers, processedBudgetMap]);
+  }, [view, setupData, projectedSalary, actualSalary, projectedSalaryByPeriod, actualSalaryByPeriod, selectedMonth, selectedYear, selectedTiming, savedSetups, excludedInstallmentIds, excludedWalletIds, excludedCreditIds, wallets, getStashAggregates, onReloadSetups, installments, getPaymentSchedule, shouldShowInstallment, transactions, creditBudgetAccounts, currentPeriods, billers, processedBudgetMap, currentUserId]);
 
   const triggerAutoSave = useCallback(() => {
     if (autoSaveTimeoutRef.current) {
@@ -4753,7 +4728,8 @@ const upcomingItems = React.useMemo(() => {
       archiveSubmitting={archiveSubmitting}
       // 🟢 ALSO PASS THE ARRAYS DOWN AS DIRECT PROPS:
       transactions={transactions} 
-      accounts={accounts}         
+      accounts={accounts}
+      userId={currentUserId}
     />
   </div>
 
@@ -4788,7 +4764,8 @@ const upcomingItems = React.useMemo(() => {
       archiveSubmitting={archiveSubmitting}
       // 🟢 ALSO PASS THE ARRAYS DOWN AS DIRECT PROPS:
       transactions={transactions} 
-      accounts={accounts}         
+      accounts={accounts}
+      userId={currentUserId}
     />
 
       </div>
@@ -5022,31 +4999,31 @@ const totalSpend = grandTotal;
   
   
   const currentMonthIndex = MONTHS.indexOf(selectedMonth);
-  const allIncomeTxs = (transactions || []).filter(tx => {
-    // 🟢 1. STRICT DB TYPE CHECK
-    if (tx.transaction_type !== 'income') return false; 
-    
-    const txDate = new Date(tx.date);
-    if (txDate.getMonth() !== currentMonthIndex || txDate.getFullYear() !== selectedYear) return false;
+  const activeScheduledPeriod = currentPeriods[activePeriodIndex - 1];
+  const activeScheduledStart = new Date(
+    activeScheduledPeriod?.startDate || new Date(selectedYear, currentMonthIndex, 1)
+  );
+  activeScheduledStart.setHours(0, 0, 0, 0);
+  const activeScheduledEnd = new Date(
+    activeScheduledPeriod?.endDate || new Date(selectedYear, currentMonthIndex + 1, 0)
+  );
+  activeScheduledEnd.setHours(23, 59, 59, 999);
 
-    // 🟢 2. ISOLATE BY TAB: Push this income into the correct tab based on its explicit notes or date
-    const periodNames = ['First', 'Second', 'Third', 'Fourth', 'Fifth'];
-    const pIndex = Number(activePeriodIndex) - 1;
-    const pName = periodNames[pIndex] ? `${periodNames[pIndex]} Paycheck` : `Paycheck ${activePeriodIndex}`;
-    const targetLabel = `Income - ${selectedMonth} (${pName})`;
-    const legacyLabel = Number(activePeriodIndex) === 1 ? '1/2' : '2/2'; 
-
-    if (tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record')) {
-      return tx.notes === targetLabel || tx.notes.includes(`- ${legacyLabel}`);
-    } else {
-      return getPeriodIndexForDate(txDate.getDate()) === Number(activePeriodIndex);
-    }
-  });
+  const userTransactionsForSummary = getUserTransactions(transactions || [], currentUserId);
+  const allIncomeTxs = findPaycheckIncomeForTab(
+    userTransactionsForSummary,
+    selectedMonth,
+    selectedYear,
+    Number(activePeriodIndex),
+    activeScheduledStart,
+    activeScheduledEnd,
+    currentUserId
+  );
 
 
     // 🟢 NEW ENGINE: Independent Other Income (Side hustles, refunds, etc.)
         // 🟢 Independent Other Income (Side hustles, refunds, etc.)
-        const otherIncomeTxs = (transactions || []).filter(tx => {
+        const otherIncomeTxs = userTransactionsForSummary.filter(tx => {
           // 1. MUST be the new dedicated 'income' type!
           if (tx.transaction_type !== 'income') return false;
       
@@ -5055,10 +5032,7 @@ const totalSpend = grandTotal;
           if (txDate.getMonth() !== currentMonthIndex || txDate.getFullYear() !== selectedYear) return false;
       
           // 3. EXPLICITLY EXCLUDE PRIMARY PAYCHECKS (so they don't get counted twice)
-          const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
-          const nameLower = (tx.name || '').trim().toLowerCase(); 
-          
-          const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income';
+          const isPrimaryIncome = isPrimaryPaycheckIncome(tx);
           
           if (isPrimaryIncome) return false;
       
@@ -5096,7 +5070,7 @@ const totalSpend = grandTotal;
   const remaining = hasActualIncome ? (netIncome - actualDebitSpend) : (netIncome - totalSpend);
 
   // 🟢 PROGRESS BAR MATH
-  const periodTxs = (transactions || []).filter(tx => {
+  const periodTxs = userTransactionsForSummary.filter(tx => {
     const txDate = new Date(tx.date);
     return txDate.getMonth() === MONTHS.indexOf(selectedMonth) && txDate.getFullYear() === selectedYear;
   });
@@ -8914,4 +8888,3 @@ const ConfirmDialog: React.FC<{ show: boolean; title: string; message: string; o
 );
 
 export default Budget;
-
