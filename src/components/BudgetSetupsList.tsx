@@ -1,6 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { SavedBudgetSetup } from '../types';
-import { calculatePaycheckDebitSpend, findPaycheckIncomeForTab, getPaycheckDateWindow, getUserTransactions } from '../utils/paycheckCalculations';
 import { ArrowRight, Archive, RotateCcw, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -19,8 +18,74 @@ interface BudgetSetupsListProps {
   // 🟢 ADD THESE:
   transactions?: any[];
   accounts?: any[];
-  userId?: string;
 }
+
+
+type PaycheckBadgeStatus = 'live' | 'projected';
+
+const getGroupPaycheckStatuses = (
+  group: { month: string; year: number; setups: SavedBudgetSetup[] },
+  transactions: any[]
+): Record<number, PaycheckBadgeStatus> => {
+  const masterSetup = group.setups.find(s => s.timing === 'unified')
+    || group.setups.find(s => s.data && s.data._periodTotals)
+    || [...group.setups].sort((a, b) => (b.totalAmount || 0) - (a.totalAmount || 0))[0]
+    || group.setups[0];
+
+  const periodKeys = new Set<number>([1, 2]);
+  Object.keys(masterSetup?.data?._periodTotals || {}).forEach(key => {
+    const n = Number(key);
+    if (Number.isInteger(n) && n > 0) periodKeys.add(n);
+  });
+
+  const result: Record<number, PaycheckBadgeStatus> = {};
+  periodKeys.forEach(periodIndex => {
+    const timing = periodIndex === 1 ? '1/2' : periodIndex === 2 ? '2/2' : `${periodIndex}/${periodIndex}`;
+    const specificSetup = masterSetup?.data?._periodTotals
+      ? masterSetup
+      : group.setups.find(s => s.timing === timing) || masterSetup;
+
+    const actualRaw = specificSetup?.data?._actualSalaryByPeriod?.[periodIndex]
+      ?? specificSetup?.data?._actualSalary;
+    const actualValue = actualRaw !== undefined && actualRaw !== null && String(actualRaw).trim() !== ''
+      ? Number(actualRaw)
+      : 0;
+
+    const periodName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][periodIndex - 1];
+    const paycheckName = periodName ? `${periodName} Paycheck` : `Paycheck ${periodIndex}`;
+    const targetLabel = `Income - ${group.month} (${paycheckName})`;
+    const legacyLabel = periodIndex === 1 ? '1/2' : periodIndex === 2 ? '2/2' : `${periodIndex}/${periodIndex}`;
+    const monthIndex = MONTHS.indexOf(group.month);
+
+    const hasTransactionIncome = (transactions || []).some(tx => {
+      if (tx.transaction_type !== 'income') return false;
+      const date = new Date(tx.date);
+      if (Number.isNaN(date.getTime())) return false;
+
+      const notes = String(tx.notes || '').split('|')[0].trim();
+      const name = String(tx.name || '').trim().toLowerCase();
+      const tagged = notes.startsWith('Income -') || notes.startsWith('Income Record');
+      const primary = tagged || name === 'salary' || name === 'income';
+      if (!primary) return false;
+
+      const sameMonth = date.getFullYear() === group.year && date.getMonth() === monthIndex;
+      const nextMonthDate = new Date(group.year, monthIndex + 1, 1);
+      const followingMonth = date.getFullYear() === nextMonthDate.getFullYear()
+        && date.getMonth() === nextMonthDate.getMonth();
+
+      if (notes === targetLabel) return sameMonth || followingMonth;
+      if (tagged) return sameMonth && (notes.endsWith(`- ${legacyLabel}`) || notes.endsWith(`-${legacyLabel}`));
+      if (!sameMonth) return false;
+
+      const fallbackPeriod = date.getDate() <= 15 ? 1 : 2;
+      return fallbackPeriod === periodIndex;
+    });
+
+    result[periodIndex] = actualValue > 0 || hasTransactionIncome ? 'live' : 'projected';
+  });
+
+  return result;
+};
 
 export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
   setups,
@@ -34,8 +99,7 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
   archiveSubmitting,
   // 🟢 DESTRUCTURE THEM HERE:
   transactions = [],
-  accounts = [],
-  userId
+  accounts = []
 }) => {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -109,14 +173,27 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
       >
         {sortedGroups.map((group) => {
           const mainSetup = group.setups[0];
+          const groupPeriodStatuses = getGroupPaycheckStatuses(group, transactions || []);
+          const statusValues = Object.values(groupPeriodStatuses);
+          const allPeriodsLive = statusValues.length > 0 && statusValues.every(status => status === 'live');
+          const allPeriodsProjected = statusValues.length > 0 && statusValues.every(status => status === 'projected');
+          const hasMixedPeriodStatus = !allPeriodsLive && !allPeriodsProjected;
 
           return (
             <div key={group.key} className="snap-center shrink-0 w-full md:w-[400px] bg-white dark:bg-gray-900 border-4 border-black rounded-[1.75rem] sm:rounded-[2rem] p-5 sm:p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] flex flex-col justify-between transition-colors">
               <div>
                 <div className="flex justify-between items-center mb-5 sm:mb-6">
-                   <h3 className="text-xl sm:text-2xl font-black text-gray-900 dark:text-gray-100 uppercase tracking-tight">
-                     {group.month} {group.year}
-                   </h3>
+                   <div className="flex items-center gap-2 flex-wrap">
+                     <h3 className="text-xl sm:text-2xl font-black text-gray-900 dark:text-gray-100 uppercase tracking-tight">
+                       {group.month} {group.year}
+                     </h3>
+                     {allPeriodsLive && (
+                       <span className="bg-green-100 text-green-800 border-2 border-black text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Live</span>
+                     )}
+                     {allPeriodsProjected && (
+                       <span className="bg-indigo-100 text-indigo-800 border-2 border-black text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Projected</span>
+                     )}
+                   </div>
                    {isArchived && <span className="bg-amber-100 text-amber-800 border-2 border-black text-[10px] font-black uppercase px-2 py-0.5 sm:py-1 rounded-lg">Archived</span>}
                 </div>
 
@@ -160,66 +237,83 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
                       
                       const actualStr = specificSetup.data?._actualSalaryByPeriod?.[tabNum] ?? specificSetup.data?._actualSalary;
                       const projectedStr = specificSetup.data?._projectedSalaryByPeriod?.[tabNum] ?? specificSetup.data?._projectedSalary;
+                      
+                      const actualValue = actualStr && String(actualStr).trim() !== '' ? parseFloat(String(actualStr)) : null;
+                      const incomeToUse = actualValue !== null && !isNaN(actualValue) ? actualValue : parseFloat(String(projectedStr || '0'));
 
-                      const actualValueRaw = actualStr && String(actualStr).trim() !== ''
-                        ? parseFloat(String(actualStr))
-                        : null;
-                      const actualValue = actualValueRaw !== null && !Number.isNaN(actualValueRaw)
-                        ? Math.abs(actualValueRaw)
-                        : null;
-
-                      const userTransactions = getUserTransactions(transactions || [], userId);
-                      const scheduledStart = new Date(yearToUse, monthIdx, tabNum === 1 ? 1 : 16);
-                      scheduledStart.setHours(0, 0, 0, 0);
-                      const scheduledEnd = new Date(yearToUse, monthIdx, tabNum === 1 ? 15 : new Date(yearToUse, monthIdx + 1, 0).getDate());
-                      scheduledEnd.setHours(23, 59, 59, 999);
-
-                      const tabIncomes = findPaycheckIncomeForTab(
-                        userTransactions,
-                        monthToUse,
-                        yearToUse,
-                        tabNum,
-                        scheduledStart,
-                        scheduledEnd,
-                        userId
-                      );
-                      const transactionIncome = tabIncomes.reduce(
-                        (sum, tx) => sum + Math.abs(Number.parseFloat(String(tx.amount ?? 0)) || 0),
-                        0
-                      );
-
-                      const incomeToUse = transactionIncome > 0
-                        ? transactionIncome
-                        : (actualValue !== null ? actualValue : parseFloat(String(projectedStr || '0')));
-
-                      const hasLiveIncome = tabIncomes.length > 0 || (actualValue !== null && actualValue > 0);
+                      const hasLiveIncome = groupPeriodStatuses[tabNum] === 'live';
                       let spent = 0;
 
                       if (hasLiveIncome) {
-                        let startBoundary = tabIncomes.length > 0
-                          ? new Date(tabIncomes[0].date)
-                          : new Date(scheduledStart);
-                        startBoundary.setHours(0, 0, 0, 0);
+                        // 🟢 2. IDENTIFY EXACT INCOMES (Strictly using notes or explicit tab index)
+                        const getIncomesForTab = (targetTabNum: number) => {
+                          const pName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][targetTabNum - 1] 
+                            ? `${['First', 'Second', 'Third', 'Fourth', 'Fifth'][targetTabNum - 1]} Paycheck` 
+                            : `Paycheck ${targetTabNum}`;
+                          const targetLabel = `Income - ${monthToUse} (${pName})`;
+                          const legacyLabel = targetTabNum === 1 ? '1/2' : '2/2';
+                          
+                          return (transactions || []).filter(tx => {
+                            if (tx.transaction_type !== 'income') return false;
+                            const txDate = new Date(tx.date);
+                            if (txDate.getMonth() !== monthIdx || txDate.getFullYear() !== yearToUse) return false;
+                            
+                            const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
+                            const nameLower = (tx.name || '').trim().toLowerCase();
+                            const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income';
 
-                        const { endBoundary } = getPaycheckDateWindow(
-                          userTransactions,
-                          startBoundary,
-                          userId
-                        );
+                            if (!isPrimaryIncome) return false;
+                            if (isTaggedIncome) return tx.notes === targetLabel || tx.notes?.includes(`- ${legacyLabel}`);
+                            
+                            // 🟢 THE FIX: Eliminated date math. If untagged, strictly use your getPeriodIndex logic!
+                            const txDay = txDate.getDate();
+                            const fallbackIndex = txDay <= 15 ? 1 : 2;
+                            return fallbackIndex === targetTabNum;
+                            
+                          }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+                        };
 
-                        spent = calculatePaycheckDebitSpend(
-                          userTransactions,
-                          accounts || [],
-                          startBoundary,
-                          endBoundary,
-                          userId
-                        );
-                      } else {
-                        // Planning mode: retain the saved budget allocation until
-                        // a real paycheck income has been recorded.
-                        spent = specificSetup.data?._periodTotals?.[tabNum] ?? specificSetup.totalAmount ?? 0;
-                      }
 
+                      
+                                              const tabIncomes = getIncomesForTab(tabNum);
+                                              const nextIncomes = getIncomesForTab(tabNum + 1);
+                      
+                                              // 🟢 2. SET DYNAMIC BOUNDARIES
+                                              let startBoundary = new Date(yearToUse, monthIdx, tabNum === 1 ? 1 : 16);
+                                              startBoundary.setHours(0, 0, 0, 0);
+                                              if (tabIncomes.length > 0) {
+                                                startBoundary = new Date(tabIncomes[0].date);
+                                                startBoundary.setHours(0, 0, 0, 0);
+                                              }
+                      
+                                              let endBoundary = new Date(yearToUse, monthIdx + 1, 0);
+                                              endBoundary.setHours(23, 59, 59, 999);
+                                              if (nextIncomes.length > 0) {
+                                                endBoundary = new Date(nextIncomes[0].date);
+                                                endBoundary.setHours(0, 0, 0, 0);
+                                                endBoundary = new Date(endBoundary.getTime() - 1);
+                                              }
+                                              
+                                              // 🟢 3. CALCULATE LIVE SPENT (Mirrors dailyLedger identically)
+                                              spent = (transactions || []).filter(tx => {
+                                                const txDate = new Date(tx.date);
+                                                if (txDate < startBoundary || txDate > endBoundary) return false;
+                                                
+                                                const isIncome = tx.transaction_type === 'income' || tx.transaction_type === 'cash_in';
+                                                const isExpense = !isIncome && tx.amount > 0 && tx.notes !== 'VAULT_STASH';
+                                                if (!isExpense) return false;
+                                                
+                                                const linkedAccount = accounts?.find(a => a.id === tx.payment_method_id);
+                                                const isCreditPurchase = linkedAccount && (linkedAccount.type === 'Credit' || linkedAccount.classification === 'Credit Card');
+                                                
+                                                return !isCreditPurchase; // Excludes credit swipes, but INCLUDES budget outflows like credit payments!
+                                              }).reduce((sum, tx) => sum + Math.abs(parseFloat(tx.amount as any) || 0), 0);
+                                               
+                                            } else {
+                                              // ⚪ PATH C: Planning Mode (Using ?? ensures 0 doesn't steal Grand Total)
+                                              spent = specificSetup.data?._periodTotals?.[tabNum] ?? specificSetup.totalAmount ?? 0;
+                                            }
+                      
                                             const remaining = incomeToUse - spent;
                       
 
@@ -234,8 +328,14 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
                       return (
                         <div key={periodIndex} className="space-y-1 sm:space-y-2">
                           <div className="flex justify-between items-end">
-                            <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                            <span className="flex items-center gap-2 text-[10px] sm:text-[11px] font-black uppercase tracking-wider text-gray-500 dark:text-gray-400">
                               {timingLabel}
+                              {hasMixedPeriodStatus && groupPeriodStatuses[periodIndex] === 'live' && (
+                                <span className="bg-green-100 text-green-800 border border-black text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md">Live</span>
+                              )}
+                              {hasMixedPeriodStatus && groupPeriodStatuses[periodIndex] === 'projected' && (
+                                <span className="bg-indigo-100 text-indigo-800 border border-black text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md">Projected</span>
+                              )}
                             </span>
                             <span className={`text-xs font-black ${isOverBudget ? 'text-red-500' : 'text-green-600'}`}>
                               {formatCurrency(Math.abs(remaining))} {isOverBudget ? 'Over' : 'Left'}

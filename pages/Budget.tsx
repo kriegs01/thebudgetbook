@@ -1223,10 +1223,14 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
       startBoundary.setHours(0, 0, 0, 0);
     }
 
+    // Additional income records assigned to this same paycheck do not start
+    // a new period. Only the next distinct paycheck assignment closes it.
+    const currentPaycheckAssignment = currentTabIncomes[0]?.notes || undefined;
     const { endBoundary } = getPaycheckDateWindow(
       userTransactions,
       startBoundary,
-      currentUserId
+      currentUserId,
+      currentPaycheckAssignment
     );
 
     // 3. Filter transactions strictly within these dynamic boundaries
@@ -3639,32 +3643,23 @@ const getFrozenCycleAmount = (account: Account): number => {
     };
 
     try {
-      // 1. Send the data to Supabase
-      await createTransaction(transaction as any);
-      
-        } catch (err) {
-      // We will silently catch any false-alarm errors here since we know the DB saves it successfully!
-      console.warn("Caught a post-save warning, continuing safely...", err);
-    } finally {
-      // 2. ALWAYS close the modal, reset the form, and refresh the data (even if a false alarm fired)
-      setShowSalaryModal(false);
-      
-      // Keep the current date, but clear the amount
-      setSalaryFormData(prev => ({ 
-        ...prev, 
-        name: 'Salary', 
-        amount: '' 
-      }));
-
-      await new Promise(resolve => setTimeout(resolve, 500));
-      
-      // 🟢 THE FIX: Call your actual local refresh function
-      await reloadTransactions();
-      
-      // Notify parent components if they need to update
-      if (onTransactionCreated) {
-        onTransactionCreated();
+      // Check the service result: Supabase errors may be returned without throwing.
+      const { data, error } = await createTransaction(transaction as any);
+      if (error) {
+        console.error('[Budget] Failed to save income record:', error);
+        alert('Unable to save this income record. Please try again.');
+        return;
       }
+
+      // Refresh only after the database confirms the save.
+      await reloadTransactions();
+      if (onTransactionCreated) onTransactionCreated();
+
+      setShowSalaryModal(false);
+      setSalaryFormData(prev => ({ ...prev, name: 'Salary', amount: '' }));
+    } catch (err) {
+      console.error('[Budget] Error saving income record:', err);
+      alert('Unable to save this income record. Please try again.');
     }
   }
 

@@ -1,8 +1,10 @@
 /**
  * Shared paycheck transaction logic.
  *
- * A paycheck begins on the calendar day its primary income is recorded and
- * remains open until the next primary paycheck income for the same user.
+ * A paycheck begins on the calendar day of its earliest recorded primary
+ * income for that paycheck assignment. Additional income records carrying
+ * the same assignment contribute to income totals but do not reset the
+ * paycheck boundary. The next distinct paycheck assignment closes the period.
  */
 export type PaycheckTransaction = {
   id?: string;
@@ -43,6 +45,9 @@ const isSameCalendarDay = (a: Date, b: Date) =>
   a.getMonth() === b.getMonth() &&
   a.getDate() === b.getDate();
 
+const isValidTransactionDate = (tx: PaycheckTransaction) =>
+  !Number.isNaN(new Date(tx.date).getTime());
+
 export const findPaycheckIncomeForTab = (
   transactions: PaycheckTransaction[] = [],
   month: string,
@@ -57,6 +62,8 @@ export const findPaycheckIncomeForTab = (
     'July', 'August', 'September', 'October', 'November', 'December'
   ].indexOf(month);
 
+  if (monthIndex < 0 || !Number.isFinite(year)) return [];
+
   const periodNames = ['First', 'Second', 'Third', 'Fourth', 'Fifth'];
   const periodName = periodNames[tabIndex - 1]
     ? `${periodNames[tabIndex - 1]} Paycheck`
@@ -64,32 +71,48 @@ export const findPaycheckIncomeForTab = (
   const targetLabel = `Income - ${month} (${periodName})`;
   const legacyLabel = tabIndex === 1 ? '1/2' : tabIndex === 2 ? '2/2' : `${tabIndex}/${tabIndex}`;
 
+  // A paycheck assignment may receive a late/top-up income in the following
+  // calendar month, but never indefinitely. This prevents a generic legacy
+  // label such as "Income Record - 2/2" from pulling May/June records into
+  // November merely because the tab number matches.
+  const allowedStart = new Date(year, monthIndex, 1);
+  allowedStart.setHours(0, 0, 0, 0);
+  const allowedEnd = new Date(year, monthIndex + 2, 0);
+  allowedEnd.setHours(23, 59, 59, 999);
+
   const scoped = getUserTransactions(transactions, userId)
     .filter(isPrimaryPaycheckIncome)
-    .filter(tx => {
-      const date = new Date(tx.date);
-      return !Number.isNaN(date.getTime()) &&
-        date.getMonth() === monthIndex &&
-        date.getFullYear() === year;
-    });
+    .filter(isValidTransactionDate);
 
   const tagged = scoped.filter(tx => {
     const notes = normalizeIncomeNotes(tx.notes);
-    return notes === targetLabel ||
-      ((notes.startsWith('Income Record') || notes.startsWith('Income -')) &&
-        (notes.endsWith(`- ${legacyLabel}`) || notes.endsWith(`-${legacyLabel}`)));
+    const date = new Date(tx.date);
+    if (date < allowedStart || date > allowedEnd) return false;
+
+    // Current explicit labels must match the selected month and paycheck.
+    if (notes === targetLabel) return true;
+
+    // Legacy records do not contain a month in their label. Their date is
+    // therefore the guardrail: only the selected month and following month
+    // may be associated with this tab.
+    return notes.startsWith('Income Record') &&
+      (notes.endsWith(`- ${legacyLabel}`) || notes.endsWith(`-${legacyLabel}`));
   });
 
   if (tagged.length > 0) {
     return tagged.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
   }
 
-  // Legacy untagged Salary/Income transactions use the scheduled tab window.
+  // Legacy untagged Salary/Income transactions retain the selected-month
+  // scheduled-window fallback behavior.
   if (!scheduledStart || !scheduledEnd) return [];
   return scoped.filter(tx => {
+    const notes = normalizeIncomeNotes(tx.notes);
     const date = new Date(tx.date);
-    return !normalizeIncomeNotes(tx.notes).startsWith('Income -') &&
-      !normalizeIncomeNotes(tx.notes).startsWith('Income Record') &&
+    const inSelectedMonth = date.getMonth() === monthIndex && date.getFullYear() === year;
+    return inSelectedMonth &&
+      !notes.startsWith('Income -') &&
+      !notes.startsWith('Income Record') &&
       date >= scheduledStart &&
       date <= scheduledEnd;
   }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
@@ -98,18 +121,26 @@ export const findPaycheckIncomeForTab = (
 export const getPaycheckDateWindow = (
   transactions: PaycheckTransaction[] = [],
   startDate: Date,
-  userId?: string
+  userId?: string,
+  currentPaycheckAssignment?: string | null
 ): { startBoundary: Date; endBoundary: Date; nextIncome?: PaycheckTransaction } => {
   const startBoundary = new Date(startDate);
   startBoundary.setHours(0, 0, 0, 0);
+  const currentAssignment = normalizeIncomeNotes(currentPaycheckAssignment);
 
   const nextIncome = getUserTransactions(transactions, userId)
     .filter(isPrimaryPaycheckIncome)
+    .filter(isValidTransactionDate)
     .filter(tx => {
       const date = new Date(tx.date);
-      return !Number.isNaN(date.getTime()) &&
-        date.getTime() > startBoundary.getTime() &&
-        !isSameCalendarDay(date, startBoundary);
+      if (date.getTime() <= startBoundary.getTime() || isSameCalendarDay(date, startBoundary)) return false;
+
+      // Same-assignment top-ups are part of the current paycheck, not a new
+      // paycheck boundary. For legacy unlabelled records, preserve the old
+      // behavior and let the next primary income establish the boundary.
+      const nextAssignment = normalizeIncomeNotes(tx.notes);
+      if (currentAssignment && nextAssignment === currentAssignment) return false;
+      return true;
     })
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())[0];
 
