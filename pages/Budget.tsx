@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useNavigate } from 'react-router-dom';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { BudgetItem, Account, Biller, PaymentSchedule, CategorizedSetupItem, SavedBudgetSetup, BudgetCategory, Installment, Wallet } from '../types';
-import { Plus, Check, ChevronDown, Trash2, Save, Wallet as WalletIcon, ArrowLeft, Upload, ZoomIn, Eye, ZoomOut, Download, CheckCircle2, X, AlertTriangle, Info, Archive, RotateCcw, List, Hand, Sparkles, ReceiptText, ArrowDownToLine, BanknoteArrowDown, ChartPie, Menu, Pencil } from 'lucide-react';
+import { Plus, ChartPie, Check, ChevronDown, Trash2, Save, Wallet as WalletIcon, ArrowLeft, Upload, ZoomIn, Eye, ZoomOut, Download, CheckCircle2, X, AlertTriangle, Info, Archive, RotateCcw, List, Hand, Sparkles, ReceiptText, ArrowDownToLine, BanknoteArrowDown, Menu, Pencil } from 'lucide-react';
 import { PinProtectedAction } from '../src/components/PinProtectedAction';
 import { createBudgetSetupFrontend, updateBudgetSetupFrontend } from '../src/services/budgetSetupsService';
 import { createTransaction, getAllTransactions, updateTransaction, updateTransactionAndSyncSchedule, createPaymentScheduleTransaction, uploadTransactionReceipt, getTransactionsByPaymentSchedule, getReceiptSignedUrl, deleteTransactionAndRevertSchedule, getAllStashTransactions, createTransfer } from '../src/services/transactionsService';
@@ -5344,116 +5344,212 @@ const totalSpend = grandTotal;
   
 
 
+
+  // Month/year choices for the Budget Plan heading. Include saved budget years
+  // plus a small forward/backward range so year transitions (e.g. Dec -> Jan)
+  // are always available without creating a budget automatically.
+  // This is intentionally a plain calculation, not a React hook.
+  // Budget can return early for the Summary/Sandbox views, so adding a hook
+  // here would change the hook order when switching between views.
+  const budgetMonthOptions = (() => {
+    const years = new Set<number>([
+      selectedYear - 2,
+      selectedYear - 1,
+      selectedYear,
+      selectedYear + 1,
+      selectedYear + 2,
+      new Date().getFullYear()
+    ]);
+    (savedSetups || []).forEach((setup: SavedBudgetSetup) => {
+      const year = parseInt(setup.data?._year || String(new Date().getFullYear()), 10);
+      if (Number.isFinite(year)) years.add(year);
+    });
+    return Array.from(years)
+      .sort((a, b) => b - a)
+      .flatMap(year => [...MONTHS].reverse().map(month => ({
+        month,
+        year,
+        value: `${year}-${String(MONTHS.indexOf(month) + 1).padStart(2, '0')}`,
+        label: `${month} ${year}`
+      })));
+  })();
+
+  const selectedMonthValue = `${selectedYear}-${String(MONTHS.indexOf(selectedMonth) + 1).padStart(2, '0')}`;
+  const handleBudgetMonthChange = (value: string) => {
+    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
+    const [yearPart, monthPart] = value.split('-');
+    const nextYear = parseInt(yearPart, 10);
+    const nextMonthIndex = parseInt(monthPart, 10) - 1;
+    if (!Number.isFinite(nextYear) || nextMonthIndex < 0 || nextMonthIndex > 11) return;
+    setSelectedYear(nextYear);
+    setSelectedMonth(MONTHS[nextMonthIndex]);
+    setActivePeriodIndex(1);
+    setSelectedTiming('1/2');
+  };
+
   return (
     <div className={`space-y-8 animate-in slide-in-from-right-4 duration-500 pb-20 w-full ${isMobile ? 'p-2' : 'p-4 md:p-8'} relative`}>
                   <div className="flex flex-col space-y-4 md:space-y-6">
         {isMobile ? (
-                                        // 📱 COMPACT MOBILE HEADER
-          <div className="flex items-center w-full mb-0 mt-1 relative z-[70] min-h-[3rem]">
-            
-          <div className="relative flex items-center h-full">
-            <select 
-              value={selectedMonth} 
-              onChange={(e) => {
-                if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
-                setSelectedMonth(e.target.value);
-              }} 
-              disabled={isReadOnly} 
-              className={`bg-transparent border-none font-black tracking-tight text-3xl outline-none appearance-none pr-8 py-1 pl-1 drop-shadow-sm ${getAccentClasses('text')}`}
-            >
-              {MONTHS.map(m => <option key={m} value={m}>{m}</option>)}
-            </select>
-            <ChevronDown className={`absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 pointer-events-none drop-shadow-sm ${getAccentClasses('text')}`} strokeWidth={3} />
-          </div>
+          // Compact heading shared with the desktop month selector.
+          <div className="flex items-start justify-between w-full mb-0 mt-1 relative z-[70] min-h-[3.5rem]">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
 
-          {/* 🟢 PORTAL TO EXACT SCREEN CORNER + STRIP INTERNAL MOBILE CSS */}
-          {isMobile && !isReadOnly && createPortal(
-            <div className="fixed top-4 right-4 z-[9999] pointer-events-auto flex items-center justify-center [&>*]:!static [&>*]:!transform-none [&>*]:!m-0">
-               <SyncIndicator status={saveStatus} />
-            </div>,
-            document.body
-          )}
-        </div>
-
-        
-        ) : (
-
-          // 💻 DESKTOP HEADER (Original Layout)
-          <>
-            <PageHeader 
-              title="Budget Plan"
-              subtitle={isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
-              icon={
-                <div className={`w-14 h-14 rounded-2xl flex items-center justify-center text-white border-[3px] border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] -rotate-3 transition-all hover:rotate-0 hover:scale-110 z-10 relative ${getAccentClasses('bg')}`}>
-                  <ChartPie className="w-7 h-7" />
-                </div>
-              }
-              actions={
-                <div className="flex items-center gap-3 flex-wrap justify-end">
-                  {!isReadOnly && <SyncIndicator status={saveStatus} />}
-                  {currentSetup && isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleReopenSetup(currentSetup)} actionLabel="Reopen Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><RotateCcw className="w-4 h-4" /><span className="hidden sm:inline">Reopen</span></button></PinProtectedAction>)}
-                  {currentSetup && !isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleArchiveSetup(currentSetup)} actionLabel="Close Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-amber-50 text-amber-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><Archive className="w-4 h-4" /><span className="hidden sm:inline">Close</span></button></PinProtectedAction>)}
-                  {!isReadOnly && (
-  <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
-    <button onClick={(e) => e.preventDefault()} className={`flex items-center gap-2 text-white px-5 py-3 rounded-xl font-bold transition-all border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] text-sm ${getAccentClasses('bg')}`}>
-      <Save className="w-4 h-4" />
-      <span className="hidden sm:inline">Save</span>
-    </button>
-  </PinProtectedAction>
-)}
-
-{/* 🟢 NEW: Manual Refresh Button */}
-<button
-  onClick={async () => {
-    await reloadTransactions();
-    await reloadPaymentSchedules();
-    setSaveStatus('saved');
-    setTimeout(() => setSaveStatus('idle'), 2000);
-  }}
-  className="flex items-center gap-2 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
-  title="Refresh transactions from database"
->
-  <RotateCcw className="w-4 h-4" />
-  <span className="hidden sm:inline">Refresh</span>
-</button>
-                </div>
-              }
-            />
-
-            <div className="flex items-center justify-between w-full md:justify-center mb-6 md:relative">
-              <div className="flex-none md:absolute md:left-0 md:top-1/2 md:-translate-y-1/2">
-                <button 
-                  onClick={async () => {
-                    if (!isReadOnly) {
-                      await autoSave();
-                    }
-                    setView('summary');
-                  }} 
-                  className="flex items-center justify-center w-10 h-10 rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[0.5px] hover:translate-y-[0.5px] transition-all shrink-0"
+              <div className="min-w-0 flex-1">
+              <div className="group relative inline-flex items-center gap-1 max-w-full">
+                <span className={`text-3xl font-black tracking-tight drop-shadow-sm ${getAccentClasses('text')}`}>
+                  {selectedMonth} {selectedYear}
+                </span>
+                <ChevronDown className="w-5 h-5 shrink-0 text-gray-500 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" />
+                <select
+                  aria-label="Select budget month and year"
+                  value={selectedMonthValue}
+                  onChange={(e) => handleBudgetMonthChange(e.target.value)}
+                  disabled={isReadOnly}
+                  className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
                 >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-              </div>
-      
-              <div className="flex-grow flex justify-center items-center space-x-2 md:flex-grow-0">
-                <select 
-                  value={selectedMonth} 
-                  onChange={(e) => {
-                    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
-                    setSelectedMonth(e.target.value);
-                  }} 
-                  disabled={isReadOnly} 
-                  className={`bg-white dark:bg-gray-900 border-2 border-black rounded-xl md:rounded-[1.5rem] h-10 md:h-auto px-3 md:px-8 md:py-4 font-black text-xs md:text-base shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-center appearance-none ${getAccentClasses('text')}`}
-                >
-                  {MONTHS.map(m => <option key={m} value={m}>{m}</option>)}
+                  {budgetMonthOptions.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
                 </select>
-
-                {legacyMode && (
-                  <span className="hidden md:block text-[10px] font-black text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 border-2 border-black px-4 py-2 rounded-full uppercase tracking-widest">Legacy Budget</span>
-                )}
+              </div>
+              <div className="mt-1 text-sm font-bold italic text-gray-500 dark:text-gray-400">
+                {isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
+              </div>
+              <div className={`mt-2 h-[6px] w-[120px] rounded-sm ${getAccentClasses('bg')}`} />
+              {legacyMode && (
+                <span className="mt-2 inline-block text-[10px] font-black text-gray-400 bg-gray-100 dark:bg-gray-800 border-2 border-black px-3 py-1 rounded-full uppercase tracking-widest">Legacy Budget</span>
+              )}
               </div>
             </div>
-          </>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!isReadOnly) await autoSave();
+                  setView('summary');
+                }}
+                aria-label="Back to budget overview"
+                title="Back to budget overview"
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              {!isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
+                  <button type="button" onClick={(e) => e.preventDefault()} aria-label="Save budget" title="Save budget" className={`flex h-10 w-10 items-center justify-center rounded-xl text-white border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] ${getAccentClasses('bg')}`}>
+                    <Save className="w-5 h-5" />
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  setSaveStatus('saved');
+                  setTimeout(() => setSaveStatus('idle'), 2000);
+                }}
+                aria-label="Refresh budget data"
+                title="Refresh budget data"
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
+              >
+                <RotateCcw className="w-5 h-5" />
+              </button>
+            </div>
+
+            {!isReadOnly && createPortal(
+              <div className="fixed top-4 right-4 z-[9999] pointer-events-auto flex items-center justify-center [&>*]:!static [&>*]:!transform-none [&>*]:!m-0">
+                <SyncIndicator status={saveStatus} />
+              </div>,
+              document.body
+            )}
+          </div>
+        ) : (
+          // Desktop heading: month/year is the title and the selector itself.
+          <div className="flex items-start justify-between gap-4 w-full">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+
+              <div className="min-w-0 flex-1">
+              <div className="group relative inline-flex items-center gap-2 max-w-full">
+                <span className="text-4xl md:text-5xl font-black tracking-tight leading-none relative z-10 text-gray-900 dark:text-white">
+                {selectedMonth} {selectedYear}
+                </span>
+                <ChevronDown className="w-6 h-6 shrink-0 text-gray-500 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" />
+                <select
+                  aria-label="Select budget month and year"
+                  value={selectedMonthValue}
+                  onChange={(e) => handleBudgetMonthChange(e.target.value)}
+                  disabled={isReadOnly}
+                  className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                >
+                  {budgetMonthOptions.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="mt-1 text-base font-bold italic text-gray-500 dark:text-gray-400">
+                {isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
+              </div>
+              <div className={`mt-3 h-[7px] w-[120px] rounded-sm ${getAccentClasses('bg')}`} />
+              {legacyMode && (
+                <span className="mt-3 inline-block text-[10px] font-black text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 border-2 border-black px-4 py-2 rounded-full uppercase tracking-widest">Legacy Budget</span>
+              )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap justify-end shrink-0">
+              {!isReadOnly && <SyncIndicator status={saveStatus} />}
+              {currentSetup && isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={() => handleReopenSetup(currentSetup)} actionLabel="Reopen Budget">
+                  <button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50">
+                    <RotateCcw className="w-4 h-4" /><span className="hidden sm:inline">Reopen</span>
+                  </button>
+                </PinProtectedAction>
+              )}
+              {currentSetup && !isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={() => handleArchiveSetup(currentSetup)} actionLabel="Close Budget">
+                  <button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-amber-50 text-amber-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50">
+                    <Archive className="w-4 h-4" /><span className="hidden sm:inline">Close</span>
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!isReadOnly) await autoSave();
+                  setView('summary');
+                }}
+                aria-label="Back to budget overview"
+                title="Back to budget overview"
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              {!isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
+                  <button type="button" onClick={(e) => e.preventDefault()} aria-label="Save budget" title="Save budget" className={`flex h-11 w-11 items-center justify-center rounded-xl text-white transition-all border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] ${getAccentClasses('bg')}`}>
+                    <Save className="w-5 h-5" />
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  setSaveStatus('saved');
+                  setTimeout(() => setSaveStatus('idle'), 2000);
+                }}
+                aria-label="Refresh budget data"
+                title="Refresh budget data"
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
+              >
+                <RotateCcw className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
