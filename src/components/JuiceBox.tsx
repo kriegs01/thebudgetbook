@@ -8,7 +8,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 import { squeezeMariBank, StandardTransaction } from '../utils/parsers/maribank';
 import { createTransaction } from '../services/transactionsService';
 import type { Transaction } from '../types';
-import { extractTransactions } from '../utils/parserEngine'; // Adjust path as needed
+import { extractTransactions, parseUnionBankCreditExcel, parseUnionBankCreditExcelWithPassword } from '../utils/parserEngine';
 
 // 🟢 ADD THESE TWO LINES:
 import { encryptPassword, decryptPassword } from '../utils/cryptoUtils';
@@ -35,6 +35,10 @@ interface JuiceBoxProps {
   existingTransactions?: Transaction[];
   installments?: any[];
   onImportComplete?: () => void;
+  /** When supplied, imports are attached to this credit-card statement. */
+  statementId?: string | null;
+  /** Bank name from the credit account currently being viewed. */
+  accountBank?: string;
 }
 
 
@@ -74,7 +78,8 @@ const findMatchingInstallment = (tx: any, installments: any[]) => {
 };
 
 
-export const JuiceBox: React.FC<JuiceBoxProps> = ({ selectedAccountId, vaultAccountId, existingTransactions, installments, onImportComplete }) => {
+export const JuiceBox: React.FC<JuiceBoxProps> = ({ selectedAccountId, vaultAccountId, existingTransactions, installments, onImportComplete, statementId, accountBank }) => {
+  const isStatementImport = Boolean(statementId);
   const [status, setStatus] = useState<'idle' | 'processing' | 'success'>('idle');
   const [pendingTransactions, setPendingTransactions] = useState<PendingRow[]>([]);
   const [showReviewModal, setShowReviewModal] = useState(false);
@@ -92,6 +97,7 @@ export const JuiceBox: React.FC<JuiceBoxProps> = ({ selectedAccountId, vaultAcco
       // 🟢 Dynamic Banks State
   const [availableBanks, setAvailableBanks] = useState<BankConfig[]>([]);
   const [isLoadingBanks, setIsLoadingBanks] = useState(true);
+  const [statementValidation, setStatementValidation] = useState<string | null>(null);
 
   // Fetch visible banks from Supabase
   useEffect(() => {
@@ -154,30 +160,122 @@ export const JuiceBox: React.FC<JuiceBoxProps> = ({ selectedAccountId, vaultAcco
   // 🟢 ZERO-KNOWLEDGE PDF UNLOCKER STATE
   const [pdfUnlockConfig, setPdfUnlockConfig] = useState<{
     show: boolean;
-    mode: 'unlock' | 'save';
+    mode: 'unlock' | 'save' | 'excel';
     encryptedPassword?: string;
     arrayBuffer?: ArrayBuffer;
+    fileType?: 'pdf' | 'excel';
   } | null>(null);
   const [unlockForm, setUnlockForm] = useState({ pdfPassword: '', webappPin: '' });
   const [unlockError, setUnlockError] = useState('');
   const [isUnlocking, setIsUnlocking] = useState(false);
 
 
-  // Group the fetched banks by category for the dropdown
-  const groupedBanks = availableBanks.reduce((acc, bank) => {
+  // Statement imports use the same database-backed switchboard as ordinary
+  // imports, filtered to credit-card engines. The viewed account name does not
+  // determine which parser the user can select.
+  const statementBankOptions: BankConfig[] = availableBanks.filter(
+    bank => bank.category?.toLowerCase() === 'credit cards' && bank.is_visible
+  );
+  const banksForSelector = isStatementImport ? statementBankOptions : availableBanks;
+  const groupedBanks = banksForSelector.reduce((acc, bank) => {
     if (!acc[bank.category]) acc[bank.category] = [];
     acc[bank.category].push(bank);
     return acc;
   }, {} as Record<string, BankConfig[]>);
 
+  useEffect(() => {
+    if (isStatementImport) setSelectedBank('');
+  }, [isStatementImport, statementId]);
 
-    // 🟢 1. THE EXTRACTION ENGINE (Moved here so both normal and unlocked PDFs can use it)
+
+    // Shared review preparation for PDF and Excel parsers.
+    const processParsedTransactions = (rawTransactions: StandardTransaction[], validationMessage?: string) => {
+      if (rawTransactions.length === 0) {
+        alert("No transactions found or unrecognized statement format.");
+        setStatus('idle');
+        return;
+      }
+
+      setStatementValidation(validationMessage || null);
+
+      const VAULT_DICTIONARY: Record<string, string[]> = {
+        'gotyme': ['go save', 'goalsave'],
+        'tonik': ['stash'],
+        'maya': ['personal goals']
+      };
+
+      const currentBankName = banksForSelector.find(b => b.id === selectedBank)?.name.toLowerCase() || '';
+      const activeVaultKeywords = isStatementImport
+        ? []
+        : Object.entries(VAULT_DICTIONARY).find(([bankKey]) => currentBankName.includes(bankKey))?.[1] || [];
+
+      // Preserve the existing vault detection calculation for ordinary imports.
+      // Statement imports never create vault legs.
+      const expandedTransactions = rawTransactions.flatMap(tx => {
+        const rawName = (tx.name || '').toLowerCase();
+        const isVaultTransfer = activeVaultKeywords.length > 0 && activeVaultKeywords.some(kw => rawName.includes(kw));
+
+        if (!isStatementImport && isVaultTransfer && vaultAccountId) {
+          return [
+            { ...tx, id: `${(tx as any).id || tx.name}_main`, transaction_type: 'internal_transfer', paymentMethodId: selectedAccountId },
+            { ...tx, id: `${(tx as any).id || tx.name}_vault`, name: `Vault: ${tx.name}`, amount: Math.abs(tx.amount), transaction_type: 'internal_transfer', paymentMethodId: vaultAccountId }
+          ];
+        }
+        return [{ ...tx, paymentMethodId: selectedAccountId }];
+      });
+
+      const autoMatchedLinks: Record<string, string[]> = {};
+      const processedRows: PendingRow[] = rawTransactions.map((tx, idx) => {
+        const txDateStr = new Date(tx.date).toISOString().slice(0, 10);
+        const uniqueRowId = (tx as any).id || `import_row_${idx}_${Date.now()}`;
+        const signature = `[JB_Ref: ${tx.name}_${Math.abs(tx.amount)}]`;
+
+        const matchedExistingTx = (existingTransactions || []).find(existing => {
+          const existingDateStr = new Date(existing.date).toISOString().slice(0, 10);
+          return (existing.paymentMethodId === selectedAccountId || (existing as any).payment_method_id === selectedAccountId) &&
+            Math.abs(existing.amount) === Math.abs(tx.amount) &&
+            existingDateStr === txDateStr;
+        });
+
+        const isMatchedByRef = knownSignatures.some(ref => ref.includes(signature));
+        const isMatch = !!matchedExistingTx || isMatchedByRef;
+
+        if (tx.name === 'Funds Transfer' && !isMatch) {
+          const txAmount = Math.abs(tx.amount);
+          const isIncomingTransfer = tx.amount > 0;
+          const smartMatch = (existingTransactions || []).find(ledgerTx => {
+            if ((ledgerTx as any).iou_status !== 'pending') return false;
+            const ledgerAmount = Math.abs(ledgerTx.amount);
+            if (isIncomingTransfer) return (ledgerTx as any).beneficiary_id && ledgerAmount === txAmount;
+            return (ledgerTx as any).payer_id && ledgerAmount === txAmount;
+          });
+          if (smartMatch) autoMatchedLinks[uniqueRowId] = [`tx_${smartMatch.id}`];
+        }
+
+        return {
+          ...tx,
+          id: uniqueRowId,
+          isDuplicate: isMatch,
+          excluded: isMatch,
+          existingId: matchedExistingTx?.id
+        };
+      });
+
+      // Preserve existing review-row behavior; vault expansion is not applied to statement imports.
+      void expandedTransactions;
+
+      setMatchedLinks(autoMatchedLinks);
+      setPendingTransactions(processedRows);
+      setShowReviewModal(true);
+      setStatus('idle');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    };
+
     const processPdfDoc = async (pdfDoc: any) => {
       let extractedText = '';
       for (let i = 1; i <= pdfDoc.numPages; i++) {
         const page = await pdfDoc.getPage(i);
         const textContent = await page.getTextContent();
-        
         const pageText = textContent.items.map((item: any) => {
           const str = item.str.trim();
           if (/^[\d,]+\.\d{2}$/.test(str) && item.transform) {
@@ -185,216 +283,159 @@ export const JuiceBox: React.FC<JuiceBoxProps> = ({ selectedAccountId, vaultAcco
           }
           return str;
         }).join('\n');
-        
         extractedText += pageText + '\n';
       }
-  
+
       console.log(`Parsing text through squeeze engine for: ${selectedBank}`);
-      const rawTransactions = extractTransactions(selectedBank, extractedText);
-  
-      if (rawTransactions.length === 0) {
-        alert("No transactions found or unrecognized statement format.");
-        setStatus('idle');
-        return;
-      }
-
-      // 🟢 NEW: The flexible dictionary for bank-specific vault keywords
-const VAULT_DICTIONARY: Record<string, string[]> = {
-  'gotyme': ['go save', 'goalsave'], 
-  'tonik': ['stash'],                
-  'maya': ['personal goals']         
-};
-
-const currentBankName = availableBanks.find(b => b.id === selectedBank)?.name.toLowerCase() || '';
-
-// 🟢 Dynamically load the keywords for the currently selected bank
-const activeVaultKeywords = Object.entries(VAULT_DICTIONARY)
-  .find(([bankKey]) => currentBankName.includes(bankKey))?.[1] || [];
-
-const expandedTransactions = rawTransactions.flatMap(tx => {
-  const rawName = (tx.name || '').toLowerCase();
-  
-  // 🟢 Trigger the split ONLY if the bank has active keywords AND the transaction matches one
-  const isVaultTransfer = activeVaultKeywords.length > 0 && activeVaultKeywords.some(kw => rawName.includes(kw));
-
-    // If it's a stash movement AND this account has a vault configured
-    if (isVaultTransfer && vaultAccountId) {
-      const mainLeg = {
-        ...tx,
-        id: `${tx.id}_main`, // 🟢 FIX: Make the ID unique
-        transaction_type: 'internal_transfer',
-        paymentMethodId: selectedAccountId,
-      };
-  
-      const vaultLeg = {
-        ...tx,
-        id: `${tx.id}_vault`, // 🟢 FIX: Make the ID unique
-        name: `Vault: ${tx.name}`,
-        amount: Math.abs(tx.amount), 
-        transaction_type: 'internal_transfer',
-        paymentMethodId: vaultAccountId, 
-      };
-  
-      return [mainLeg, vaultLeg];
-    }
-  
-
-  // Otherwise, return standard transaction
-  return { ...tx, paymentMethodId: selectedAccountId };
-});
-
-  
-      const autoMatchedLinks: Record<string, string[]> = {};
-      const processedRows: PendingRow[] = rawTransactions.map((tx, idx) => {
-        const txDateStr = new Date(tx.date).toISOString().slice(0, 10);
-        const uniqueRowId = tx.id || `pdf_row_${idx}_${Date.now()}`;
-  
-        const signature = `[JB_Ref: ${tx.name}_${Math.abs(tx.amount)}]`;
-  
-        const matchedExistingTx = (existingTransactions || []).find(existing => {
-          const existingDateStr = new Date(existing.date).toISOString().slice(0, 10);
-          return existing.paymentMethodId === selectedAccountId &&
-                 Math.abs(existing.amount) === Math.abs(tx.amount) &&
-                 existingDateStr === txDateStr;
-        });
-        
-        const isMatchedByRef = knownSignatures.some(ref => ref.includes(signature));
-        const isMatch = !!matchedExistingTx || isMatchedByRef; 
-  
-        if (tx.name === 'Funds Transfer' && !isMatch) {
-          const txAmount = Math.abs(tx.amount);
-          const isIncomingTransfer = tx.amount > 0;
-  
-          const smartMatch = (existingTransactions || []).find(ledgerTx => {
-            if ((ledgerTx as any).iou_status !== 'pending') return false;
-            
-            const ledgerAmount = Math.abs(ledgerTx.amount);
-            if (isIncomingTransfer) return (ledgerTx as any).beneficiary_id && ledgerAmount === txAmount;
-            return (ledgerTx as any).payer_id && ledgerAmount === txAmount;
-          });
-  
-          if (smartMatch) autoMatchedLinks[uniqueRowId] = [`tx_${smartMatch.id}`];
-        }
-  
-        return {
-          ...tx,
-          id: uniqueRowId, 
-          isDuplicate: isMatch, 
-          excluded: isMatch,    
-          existingId: matchedExistingTx?.id 
-        };
-      });
-  
-      setMatchedLinks(autoMatchedLinks);
-      setPendingTransactions(processedRows);
-      setShowReviewModal(true);
-      setStatus('idle');
-      if (fileInputRef.current) fileInputRef.current.value = ''; 
+      processParsedTransactions(extractTransactions(selectedBank, extractedText));
     };
-  
+
     // 🟢 2. THE NEW INTERCEPTOR
     const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file || !selectedAccountId) {
+      const selectedFile = e.target.files?.[0];
+      if (!selectedFile || !selectedAccountId) {
         alert("Please select an account first!");
         return;
       }
-  
+
       setStatus('processing');
-  
+      setStatementValidation(null);
+
       try {
-        const arrayBuffer = await file.arrayBuffer();
-        
+        const arrayBuffer = await selectedFile.arrayBuffer();
+
+        if (selectedBank === 'unionbank_credit') {
+          try {
+            const result = parseUnionBankCreditExcel(arrayBuffer);
+            processParsedTransactions(result.transactions, result.validationMessage);
+          } catch (excelError: any) {
+            const errorMessage = String(excelError?.message || '').toLowerCase();
+            const isPasswordProtected =
+              errorMessage.includes('password-protected') ||
+              errorMessage.includes('password protected') ||
+              errorMessage.includes('encrypted') ||
+              errorMessage.includes('encryption');
+
+            if (!isPasswordProtected) throw excelError;
+
+            // UnionBank generates a unique password for each downloaded
+            // statement. Never retrieve or save a reusable credential for Excel.
+            setPdfUnlockConfig({
+              show: true,
+              mode: 'excel',
+              arrayBuffer,
+              fileType: 'excel'
+            });
+            setUnlockError('');
+            setStatus('idle');
+            return;
+          }
+          return;
+        }
+
         try {
-          // Try to open it normally first
-// 🟢 AFTER: Slice the buffer so the worker doesn't consume our only copy
-const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer.slice(0) });
+          const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer.slice(0) });
           const pdfDoc = await loadingTask.promise;
           await processPdfDoc(pdfDoc);
-  
         } catch (pdfError: any) {
-          // 🟢 TRAP THE ENCRYPTION ERROR!
           if (pdfError.name === 'PasswordException') {
             console.log("PDF is encrypted. Checking vault for saved credentials...");
-            
-            // Check our new Supabase vault
             const { data: encryptedPass } = await getStatementCredential(selectedBank);
-  
+
             if (encryptedPass) {
-              // We have a saved password! Ask for PIN to unlock it.
-              setPdfUnlockConfig({ show: true, mode: 'unlock', encryptedPassword: encryptedPass, arrayBuffer });
+              setPdfUnlockConfig({ show: true, mode: 'unlock', encryptedPassword: encryptedPass, arrayBuffer, fileType: 'pdf' });
             } else {
-              // No saved password. Ask for PDF password + PIN to save it.
-              setPdfUnlockConfig({ show: true, mode: 'save', arrayBuffer });
+              setPdfUnlockConfig({ show: true, mode: 'save', arrayBuffer, fileType: 'pdf' });
             }
             setStatus('idle');
             return;
-          } else {
-            throw pdfError;
           }
+          throw pdfError;
         }
       } catch (error: any) {
-        console.error('FULL PDF ERROR:', error);
-        alert(`Failed to read PDF: ${error?.message || 'Unknown error'}`);
+        console.error('STATEMENT IMPORT ERROR:', error);
+        alert(`Failed to read statement: ${error?.message || 'Unknown error'}`);
         setStatus('idle');
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
     };
-  
-    // 🟢 3. THE DECRYPTION HANDLER
+
+    // Shared password handler for PDF and password-protected Excel statements.
     const handlePdfUnlockSubmit = async (e: React.FormEvent) => {
       e.preventDefault();
       if (!pdfUnlockConfig?.arrayBuffer) return;
-  
+
       setIsUnlocking(true);
       setUnlockError('');
-  
-      try {
-        let actualPdfPassword = '';
-  
-        if (pdfUnlockConfig.mode === 'unlock') {
-          // Use their PIN to decrypt the vault string
-          const decrypted = decryptPassword(pdfUnlockConfig.encryptedPassword!, unlockForm.webappPin);
-          if (!decrypted) throw new Error("Incorrect Webapp PIN. Could not decrypt vault.");
-          actualPdfPassword = decrypted;
-        } else {
-          actualPdfPassword = unlockForm.pdfPassword;
-        }
-  
-        // Test the password against the PDF
-        // 🟢 AFTER: Slice the buffer on unlock attempts
-const loadingTask = pdfjsLib.getDocument({
-  data: pdfUnlockConfig.arrayBuffer.slice(0),
-  password: actualPdfPassword
-});
 
+      try {
+        let actualPassword = '';
+
+        if (pdfUnlockConfig.fileType === 'excel') {
+          // UnionBank passwords are unique per downloaded file; use only the
+          // password entered for this workbook and never consult the vault.
+          actualPassword = unlockForm.pdfPassword;
+        } else if (pdfUnlockConfig.mode === 'unlock') {
+          const decrypted = decryptPassword(pdfUnlockConfig.encryptedPassword!, unlockForm.webappPin);
+          if (!decrypted) throw new Error('Incorrect Webapp PIN. Could not decrypt the saved bank password.');
+          actualPassword = decrypted;
+        } else {
+          actualPassword = unlockForm.pdfPassword;
+        }
+
+        if (pdfUnlockConfig.fileType === 'excel') {
+          // hucre decrypts the Office Agile container with browser Web Crypto
+          // and returns workbook rows directly to the existing transaction parser.
+          const result = await parseUnionBankCreditExcelWithPassword(
+            pdfUnlockConfig.arrayBuffer.slice(0),
+            actualPassword
+          );
+
+          // Do not persist UnionBank Excel passwords: each downloaded
+          // statement has its own unique password.
+          setPdfUnlockConfig(null);
+          setUnlockForm({ pdfPassword: '', webappPin: '' });
+          setStatus('processing');
+          processParsedTransactions(result.transactions, result.validationMessage);
+          return;
+        }
+
+        // Existing PDF password-unlocking path remains unchanged in behavior.
+        const loadingTask = pdfjsLib.getDocument({
+          data: pdfUnlockConfig.arrayBuffer.slice(0),
+          password: actualPassword
+        });
         const pdfDoc = await loadingTask.promise;
-  
-        // If we are in 'save' mode and the password worked, encrypt and save it!
+
         if (pdfUnlockConfig.mode === 'save') {
-          const encrypted = encryptPassword(actualPdfPassword, unlockForm.webappPin);
+          const encrypted = encryptPassword(actualPassword, unlockForm.webappPin);
           await saveStatementCredential(selectedBank, encrypted);
         }
-  
-        // Cleanup and process!
+
         setPdfUnlockConfig(null);
         setUnlockForm({ pdfPassword: '', webappPin: '' });
         setStatus('processing');
-        
         await processPdfDoc(pdfDoc);
-  
+
       } catch (error: any) {
-        console.error("Unlock error:", error);
-        if (error.name === 'PasswordException') {
+        console.error('Statement unlock error:', error);
+        if (pdfUnlockConfig.fileType === 'excel') {
+          const message = String(error?.message || '').toLowerCase();
+          if (message.includes('webapp pin')) {
+            setUnlockError(error.message);
+          } else {
+            setUnlockError('Incorrect Excel password, or this workbook uses an unsupported encryption format. Enter the unique password supplied for this download.');
+          }
+        } else if (error?.name === 'PasswordException') {
           setUnlockError(pdfUnlockConfig.mode === 'unlock' ? 'Stored password failed. You may need to reset it.' : 'Incorrect PDF password.');
         } else {
-          setUnlockError(error.message || 'Failed to unlock PDF.');
+          setUnlockError(error?.message || 'Failed to unlock statement.');
         }
       } finally {
         setIsUnlocking(false);
       }
     };
-  
+
   // 👆 END OF MISSING BLOCK 👆
       
 
@@ -457,7 +498,7 @@ if (trulyNewTransactions.length > 0) {
     date: tx.date,
     transaction_type: tx.transaction_type, // 🟢 This will now correctly save 'internal_transfer'
     notes: (tx as any).notes,
-    is_reconciled: true 
+    ...(isStatementImport ? { statement_id: statementId, is_reconciled: false } : { is_reconciled: true })
   }));
 
         
@@ -498,8 +539,7 @@ if (trulyNewTransactions.length > 0) {
           const { data: txData, error: txError } = await supabase
             .from('transactions')
             .update({ 
-                is_reconciled: true, 
-                iou_status: 'settled',
+                ...(isStatementImport ? { statement_id: statementId } : { is_reconciled: true, iou_status: 'settled' }),
                 statement_ref: updateObj.signature 
             })
             .eq('id', updateObj.id)
@@ -609,7 +649,7 @@ if (trulyNewTransactions.length > 0) {
               className="w-full appearance-none rounded-2xl border-[3px] sm:border-[4px] border-black bg-white dark:bg-gray-800 px-4 py-3 sm:py-4 text-sm sm:text-lg font-black text-gray-900 dark:text-white outline-none cursor-pointer shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-all disabled:opacity-50"
             >
               <option value="" disabled>
-                {isLoadingBanks ? 'Loading available banks...' : 'Choose where this file is from...'}
+                {isLoadingBanks ? 'Loading available banks...' : (isStatementImport ? (statementBankOptions.length ? 'Choose a credit-card engine...' : 'No credit-card engines available yet') : 'Choose where this file is from...')}
               </option>
               
               {Object.entries(groupedBanks).map(([category, banks]) => (
@@ -624,7 +664,7 @@ if (trulyNewTransactions.length > 0) {
             </select>
             
             <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none">
-              {isLoadingBanks ? (
+              {(!isStatementImport && isLoadingBanks) ? (
                 <div className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin" />
               ) : (
                 <span className="text-xl font-black">↓</span>
@@ -639,14 +679,14 @@ if (trulyNewTransactions.length > 0) {
             2. Upload Statement
           </label>
           
-          <input type="file" accept="application/pdf" className="hidden" ref={fileInputRef} onChange={handleFileChange} />
+          <input type="file" accept={selectedBank === 'unionbank_credit' ? '.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel' : 'application/pdf'} className="hidden" ref={fileInputRef} onChange={handleFileChange} />
           
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={status === 'processing'}
             className="flex items-center justify-center gap-2 px-5 py-3 bg-yellow-400 text-black border-4 border-black font-black uppercase tracking-widest shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none transition-all disabled:opacity-50 rounded-xl"
           >
-            {status === 'idle' && <><span>🧃</span><span>Juice PDF</span></>}
+            {status === 'idle' && <><span>🧃</span><span>{selectedBank === 'unionbank_credit' ? 'Juice Excel' : 'Juice PDF'}</span></>}
             {status === 'processing' && <Loader2 className="w-5 h-5 animate-spin text-black" />}
             {status === 'success' && <CheckCircle2 className="w-5 h-5 text-black" />}
           </button>
@@ -665,42 +705,46 @@ if (trulyNewTransactions.length > 0) {
             
             <div className="mb-6">
               <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 mb-1">
-                {pdfUnlockConfig.mode === 'unlock' ? 'Unlock Statement' : 'Secure Statement'}
+                {pdfUnlockConfig.fileType === 'excel' ? 'Unlock Excel Statement' : (pdfUnlockConfig.mode === 'unlock' ? 'Unlock Statement' : 'Secure Statement')}
               </h2>
               <p className="text-xs font-bold text-gray-500">
-                {pdfUnlockConfig.mode === 'unlock' 
-                  ? 'Enter your Webapp PIN to decrypt your saved bank password and open this file.'
-                  : 'This PDF is locked. Enter its password and your Webapp PIN to securely save it to your vault.'}
+                {pdfUnlockConfig.fileType === 'excel'
+                  ? 'This UnionBank workbook has a unique password for this download. Enter that password to open it. It will not be saved.'
+                  : (pdfUnlockConfig.mode === 'unlock'
+                    ? 'Enter your Webapp PIN to decrypt your saved bank password and open this file.'
+                    : 'This PDF is locked. Enter its password and your Webapp PIN to securely save it to your vault.') }
               </p>
             </div>
 
             <form onSubmit={handlePdfUnlockSubmit} className="space-y-4">
-              {pdfUnlockConfig.mode === 'save' && (
+              {(pdfUnlockConfig.mode === 'save' || pdfUnlockConfig.mode === 'excel') && (
                 <div>
-                  <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">Bank PDF Password</label>
+                  <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">{pdfUnlockConfig.fileType === 'excel' ? 'Unique Excel Password' : 'Bank PDF Password'}</label>
                   <input 
                     type="password" 
                     required 
                     value={unlockForm.pdfPassword}
                     onChange={e => setUnlockForm(f => ({ ...f, pdfPassword: e.target.value }))}
-                    placeholder="e.g. Birthdate (MMDDYYYY)"
+                    placeholder={pdfUnlockConfig.fileType === 'excel' ? 'Enter password for this downloaded file' : 'Enter PDF password'}
                     className="w-full bg-gray-50 dark:bg-gray-800 border-2 border-black rounded-xl p-3 outline-none text-sm font-bold focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
               )}
               
-              <div>
-                <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">Webapp PIN</label>
-                <input 
-                  type="password" 
-                  required 
-                  maxLength={6}
-                  value={unlockForm.webappPin}
-                  onChange={e => setUnlockForm(f => ({ ...f, webappPin: e.target.value }))}
-                  placeholder="••••"
-                  className="w-full bg-indigo-50 dark:bg-indigo-900/20 border-2 border-indigo-400 rounded-xl p-3 outline-none text-center tracking-[0.5em] text-lg font-black text-indigo-600 focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
+              {pdfUnlockConfig.fileType !== 'excel' && (
+                <div>
+                  <label className="block text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">Webapp PIN</label>
+                  <input 
+                    type="password" 
+                    required 
+                    maxLength={6}
+                    value={unlockForm.webappPin}
+                    onChange={e => setUnlockForm(f => ({ ...f, webappPin: e.target.value }))}
+                    placeholder="••••"
+                    className="w-full bg-indigo-50 dark:bg-indigo-900/20 border-2 border-indigo-400 rounded-xl p-3 outline-none text-center tracking-[0.5em] text-lg font-black text-indigo-600 focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              )}
 
               {unlockError && (
                 <div className="p-3 bg-red-50 border-2 border-red-200 rounded-xl flex items-start gap-2 text-red-600">
@@ -711,10 +755,10 @@ if (trulyNewTransactions.length > 0) {
 
               <button 
                 type="submit" 
-                disabled={isUnlocking || !unlockForm.webappPin || (pdfUnlockConfig.mode === 'save' && !unlockForm.pdfPassword)}
+                disabled={isUnlocking || (pdfUnlockConfig.fileType === 'excel' ? !unlockForm.pdfPassword : (!unlockForm.webappPin || (pdfUnlockConfig.mode === 'save' && !unlockForm.pdfPassword)))}
                 className="w-full bg-black text-white py-3.5 rounded-xl font-black text-sm uppercase tracking-wider shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-none transition-all disabled:opacity-50 disabled:cursor-not-allowed mt-2"
               >
-                {isUnlocking ? 'Unlocking...' : (pdfUnlockConfig.mode === 'unlock' ? 'Unlock & Parse' : 'Save & Parse')}
+                {isUnlocking ? 'Unlocking...' : (pdfUnlockConfig.fileType === 'excel' || pdfUnlockConfig.mode === 'unlock' ? 'Unlock & Parse' : 'Save & Parse')}
               </button>
             </form>
           </div>
@@ -733,6 +777,7 @@ if (trulyNewTransactions.length > 0) {
               <div>
                 <h2 className="text-2xl font-black uppercase">JuiceBox Review</h2>
                 <p className="text-xs text-gray-500 font-bold tracking-wide mt-1">Review, link, and reconcile {pendingTransactions.length} items.</p>
+                {statementValidation && <p className="mt-2 text-xs font-bold text-amber-700 dark:text-amber-300">{statementValidation}</p>}
               </div>
               <button onClick={() => setShowReviewModal(false)} className="p-2 border-2 border-black rounded-lg hover:bg-gray-100 transition-colors">
                 <X className="w-5 h-5" />

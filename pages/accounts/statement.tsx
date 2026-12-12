@@ -18,6 +18,7 @@ import { ArrowLeft, Calendar, CreditCard, ChevronDown, Info, ChevronUp, Box, Sho
 import { getTodayIso, combineDateWithCurrentTime } from '../../src/utils/dateUtils';
 import { createTransaction, updateTransactionAndSyncSchedule, deleteTransactionAndRevertSchedule } from '../../src/services/transactionsService';
 import { PinProtectedAction } from '../../src/components/PinProtectedAction';
+import { JuiceBox } from '../../src/components/JuiceBox';
 
 
 const formatCurrency = (val: number) =>
@@ -55,6 +56,8 @@ const StatementPage: React.FC<StatementPageProps> = ({ accounts, installments = 
 
 const [showMultiBNPLModal, setShowMultiBNPLModal] = useState(false);
 const [showReviewModal, setShowReviewModal] = useState(false);
+const [showStatementJuiceBox, setShowStatementJuiceBox] = useState(false);
+const [statementImportId, setStatementImportId] = useState<string | null>(null);
 
   // 🟢 NEW: Unified Dashboard States
   const [isLedgerOpen, setIsLedgerOpen] = useState(false);
@@ -409,6 +412,8 @@ const [showAllCyclesModal, setShowAllCyclesModal] = useState(false);
       const pushStatementToDatabase = async () => {
         console.log("[Statement Handoff] Hook fired! Checking requirements...");
         const selectedCycle = cycles[selectedCycleIndex];
+
+
         
         if (!selectedCycle || !account || !accountId) {
           console.log("[Statement Handoff] Missing cycle or account data, aborting.");
@@ -702,6 +707,45 @@ const [showAllCyclesModal, setShowAllCyclesModal] = useState(false);
   }
 
   const selectedCycle = cycles[selectedCycleIndex];
+
+  const openStatementImporter = async () => {
+    if (!account || !selectedCycle) return;
+
+    try {
+      const monthIndex = monthNames.indexOf(selectedCycle.targetMonth) + 1;
+      const statementPeriod = `${selectedCycle.targetYear}-${String(monthIndex).padStart(2, '0')}`;
+      const cycleEndDate = new Date(selectedCycle.cycleEnd);
+
+      let graceDays = 21;
+      if (account.dueDate) {
+        const numStr = String(account.dueDate).replace(/\D/g, '');
+        const parsed = parseInt(numStr.length >= 8 ? numStr.slice(-2) : numStr, 10);
+        graceDays = parsed > 0 && parsed <= 31 ? parsed : 21;
+      }
+
+      // Ensure the selected cycle has a persisted credit_statements row and obtain its ID.
+      const dueDate = new Date(cycleEndDate);
+      dueDate.setDate(dueDate.getDate() + graceDays);
+      const savedStatement = await saveCreditStatement({
+        account_id: account.id,
+        statement_period: statementPeriod,
+        cutoff_date: cycleEndDate.toISOString().split('T')[0],
+        due_date: dueDate.toISOString().split('T')[0],
+        is_locked: false
+      });
+
+      if (savedStatement.error || !savedStatement.data?.id) {
+        throw savedStatement.error || new Error('Could not identify this statement.');
+      }
+
+      setStatementImportId(savedStatement.data.id);
+      setShowStatementJuiceBox(true);
+    } catch (error: any) {
+      console.error('Unable to open statement importer:', error);
+      alert(error?.message || 'Could not prepare this statement for importing. Please try again.');
+    }
+  };
+
     // 🟢 NEW: Calculate where this statement originally belongs so we can block duplicates
   let originMonth = monthNames[new Date().getMonth()];
   let originYear = new Date().getFullYear();
@@ -1022,6 +1066,13 @@ console.log('[Statement Debug] Tagged payments for this cycle:', taggedPayments.
                 </div>
 
                 <div className="flex shrink-0 flex-row flex-wrap justify-end gap-2 md:gap-3">
+                  <button
+                    type="button"
+                    onClick={openStatementImporter}
+                    className="whitespace-nowrap rounded-lg border-2 border-black bg-yellow-300 px-3 py-1 text-[10px] font-black uppercase tracking-widest text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-all hover:translate-x-[1px] hover:translate-y-[1px] hover:shadow-none"
+                  >
+                    Import Statement
+                  </button>
                   
                   
 
@@ -1617,6 +1668,39 @@ console.log('[Statement Debug] Tagged payments for this cycle:', taggedPayments.
         document.body
       )}
 
+      {showStatementJuiceBox && statementImportId && account && createPortal(
+        <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[2rem] border-[4px] border-black bg-[#fff7e8] p-5 shadow-[10px_10px_0px_0px_rgba(0,0,0,1)] dark:bg-gray-900 sm:p-7">
+            <button
+              type="button"
+              onClick={() => setShowStatementJuiceBox(false)}
+              className="absolute right-4 top-4 rounded-xl border-[3px] border-black bg-white p-2 text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] dark:bg-gray-800 dark:text-white"
+              aria-label="Close statement importer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="mb-5 pr-12">
+              <h2 className="text-xl font-black uppercase tracking-tight text-gray-900 dark:text-gray-100">Import Credit Card Statement</h2>
+              <p className="mt-1 text-xs font-bold text-gray-500 dark:text-gray-400">
+                {account.bank} · {selectedCycle?.targetMonth} {selectedCycle?.targetYear}
+              </p>
+              <p className="mt-2 text-xs text-gray-600 dark:text-gray-300">Imported transactions will be linked to this statement and will remain unreconciled until you review them.</p>
+            </div>
+            <JuiceBox
+              selectedAccountId={account.id}
+              existingTransactions={transactions as any}
+              installments={installments}
+              statementId={statementImportId}
+              accountBank={account.bank}
+              onImportComplete={async () => {
+                setShowStatementJuiceBox(false);
+                if (onRefreshData) await onRefreshData();
+              }}
+            />
+          </div>
+        </div>,
+        document.body
+      )}
 
       </div>
     </div>
