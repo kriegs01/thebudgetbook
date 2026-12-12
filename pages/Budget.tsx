@@ -556,7 +556,7 @@ const TimelineCard = ({
                       </span>
                     ) : (
                       <span className="text-[10px] font-black text-green-600 flex items-center gap-1 uppercase tracking-wider">
-                        <Check className="w-3 h-3" /> Settled
+                        <Check className="w-3 h-3" /> Paid
                       </span>
                     )}
                     
@@ -864,8 +864,7 @@ const [creditStatements, setCreditStatements] = useState<any[]>([]);
 
 const [showSandbox, setShowSandbox] = useState(false);
 
-const [isUpcomingExpanded, setIsUpcomingExpanded] = useState(false);
-const [isLedgerExpanded, setIsLedgerExpanded] = useState(false); // 🟢 ADD THIS
+const [timelinePage, setTimelinePage] = useState<'upcoming' | 'ledger'>('upcoming');
 
 
 
@@ -1583,6 +1582,11 @@ if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod)
         Object.entries(unifiedSetup.data).filter(([key]) => !key.startsWith('_'))
       );
       const incomingData = injectActiveBillers(rawData);
+      // Preserve planned expenses as setup metadata; they are intentionally excluded
+      // from the regular category/budget-spend aggregator.
+      if (Array.isArray(unifiedSetup.data._plannedExpenses)) {
+        (incomingData as any)._plannedExpenses = unifiedSetup.data._plannedExpenses;
+      }
       
       setSetupData(incomingData);
       setProjectedSalary(unifiedSetup.data._projectedSalary ?? '11000');
@@ -1599,6 +1603,7 @@ if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod)
     } else if (setupsForMonth.length > 0) {
       // 🟡 PATH B: LAZY MERGE with auto-injected active billers
       const mergedData: { [key: string]: CategorizedSetupItem[] } = {};
+      const mergedPlannedExpenses: any[] = [];
       const mergedProjected: Record<number, string> = {};
       const mergedActual: Record<number, string> = {};
       
@@ -1612,6 +1617,14 @@ if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod)
             mergedActual[periodIndex] = setup.data._actualSalary;
         }
  
+        if (Array.isArray(setup.data._plannedExpenses)) {
+          setup.data._plannedExpenses.forEach((item: any) => {
+            if (!mergedPlannedExpenses.some(existing => existing.id === item.id)) {
+              mergedPlannedExpenses.push({ ...item, periodIndex: item.periodIndex || periodIndex });
+            }
+          });
+        }
+
         Object.entries(setup.data).forEach(([category, items]) => {
           if (category.startsWith('_') || !Array.isArray(items)) return;
           if (!mergedData[category]) mergedData[category] = [];
@@ -1645,6 +1658,7 @@ if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod)
 
 
       const finalMergedData = injectActiveBillers(mergedData);
+      if (mergedPlannedExpenses.length > 0) (finalMergedData as any)._plannedExpenses = mergedPlannedExpenses;
       setSetupData(finalMergedData);
       
       setProjectedSalaryByPeriod(mergedProjected);
@@ -2279,6 +2293,15 @@ const getFrozenCycleAmount = (account: Account): number => {
   });
   const [transactionFormData, setTransactionFormData] = useState(getDefaultTransactionFormData());
 
+  // Planned expenses are stored inside the saved paycheck setup, but are kept out of the normal budget aggregator.
+  const [showPlannedExpenses, setShowPlannedExpenses] = useState(false);
+  const [plannedExpenseName, setPlannedExpenseName] = useState('');
+  const [plannedExpenseAmount, setPlannedExpenseAmount] = useState('');
+  const [plannedExpenseDueDate, setPlannedExpenseDueDate] = useState('');
+  const [plannedExpenseAccountId, setPlannedExpenseAccountId] = useState(accounts.find(a => a.type === 'Debit')?.id || accounts[0]?.id || '');
+  const [editingPlannedExpenseId, setEditingPlannedExpenseId] = useState<string | null>(null);
+  const [recordingPlannedExpenseId, setRecordingPlannedExpenseId] = useState<string | null>(null);
+
   const [showSalaryModal, setShowSalaryModal] = useState(false);
   const [showIncomeRecordsModal, setShowIncomeRecordsModal] = useState(false);
   const [salaryFormData, setSalaryFormData] = useState({
@@ -2826,6 +2849,17 @@ const getFrozenCycleAmount = (account: Account): number => {
     }
   };
 
+  // Outstanding planned expenses are projections until their payment is recorded.
+  // Keep them separate from transaction-based actual spending.
+  const getOutstandingPlannedExpenseTotal = (period: number) =>
+    ((setupData._plannedExpenses || []) as (CategorizedSetupItem & {
+      periodIndex?: number;
+      recordedTransactionId?: string | null;
+    })[])
+      .filter(item => (item.periodIndex || 1) === period)
+      .filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId)))
+      .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+
   const autoSave = useCallback(async () => {
     if (view !== 'setup') return;
     
@@ -2951,7 +2985,7 @@ const getFrozenCycleAmount = (account: Account): number => {
       }, 0);
 
 
-      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal;
+      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal + getOutstandingPlannedExpenseTotal(period);
 
     });
 
@@ -3221,6 +3255,114 @@ const getFrozenCycleAmount = (account: Account): number => {
     });
   };
 
+  const plannedExpenses = (setupData._plannedExpenses || []) as (CategorizedSetupItem & {
+    isPlannedExpense?: boolean;
+    periodIndex?: number;
+    dueDate?: string;
+    recordedTransactionId?: string | null;
+  })[];
+
+  const activePlannedExpenses = plannedExpenses.filter(item => (item.periodIndex || 1) === activePeriodIndex);
+
+  const resetPlannedExpenseForm = () => {
+    setPlannedExpenseName('');
+    setPlannedExpenseAmount('');
+    setPlannedExpenseDueDate('');
+    setPlannedExpenseAccountId(accounts.find(a => a.type === 'Debit')?.id || accounts[0]?.id || '');
+    setEditingPlannedExpenseId(null);
+  };
+
+  const savePlannedExpense = () => {
+    const name = plannedExpenseName.trim();
+    const amount = Number(plannedExpenseAmount);
+    if (!name || !Number.isFinite(amount) || amount <= 0) return;
+
+    setSetupData(prev => {
+      const current = (prev._plannedExpenses || []) as any[];
+      if (editingPlannedExpenseId) {
+        return {
+          ...prev,
+          _plannedExpenses: current.map(item => item.id === editingPlannedExpenseId
+            ? { ...item, name, amount: String(amount), dueDate: plannedExpenseDueDate || null }
+            : item)
+        };
+      }
+
+      const newItem = {
+        id: `planned-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        amount: String(amount),
+        included: true,
+        isPlannedExpense: true,
+        periodIndex: activePeriodIndex,
+        timing: selectedTiming,
+        dueDate: plannedExpenseDueDate || null,
+        recordedTransactionId: null
+      };
+      return { ...prev, _plannedExpenses: [...current, newItem] };
+    });
+    resetPlannedExpenseForm();
+  };
+
+  const editPlannedExpense = (item: any) => {
+    setEditingPlannedExpenseId(item.id);
+    setPlannedExpenseName(item.name || '');
+    setPlannedExpenseAmount(String(item.amount || ''));
+    setPlannedExpenseDueDate(item.dueDate || '');
+  };
+
+  const deletePlannedExpense = (itemId: string) => {
+    setSetupData(prev => ({
+      ...prev,
+      _plannedExpenses: (prev._plannedExpenses || []).filter((item: any) => item.id !== itemId)
+    }));
+    if (editingPlannedExpenseId === itemId) resetPlannedExpenseForm();
+  };
+
+  const recordPlannedExpensePayment = async (item: any) => {
+    if (recordingPlannedExpenseId === item.id) return;
+    if (!plannedExpenseAccountId) {
+      alert('Please select the account used for this payment.');
+      return;
+    }
+    const amount = Number(item.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      alert('Please enter a valid planned expense amount.');
+      return;
+    }
+
+    setRecordingPlannedExpenseId(item.id);
+    try {
+      const transactionDate = getTodayIso();
+      const marker = `PLANNED_EXPENSE:${item.id}`;
+      const result = await createTransaction({
+        name: item.name,
+        date: combineDateWithCurrentTime(transactionDate),
+        amount: Math.abs(amount),
+        payment_method_id: plannedExpenseAccountId,
+        transaction_type: 'payment',
+        notes: marker
+      } as any);
+
+      if (result.error || !result.data?.id) {
+        console.error('[Budget] Could not record planned expense:', result.error);
+        alert('The payment could not be recorded. Please try again.');
+        return;
+      }
+
+      setSetupData(prev => ({
+        ...prev,
+        _plannedExpenses: (prev._plannedExpenses || []).map((entry: any) =>
+          entry.id === item.id ? { ...entry, recordedTransactionId: result.data.id, recordedAt: new Date().toISOString() } : entry
+        )
+      }));
+      if (onTransactionCreated) onTransactionCreated();
+      await reloadTransactions();
+    } finally {
+      setRecordingPlannedExpenseId(null);
+    }
+  };
+
   const handleSaveSetup = async () => {
     const isSameMonthAndYear = (s: SavedBudgetSetup) =>
       s.month === selectedMonth &&
@@ -3365,7 +3507,7 @@ const getFrozenCycleAmount = (account: Account): number => {
         return s;
       }, 0);
 
-      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal;
+      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal + getOutstandingPlannedExpenseTotal(period);
     });
 
     const total = Object.values(_periodTotals).reduce((sum, val) => sum + (val as number), 0);
@@ -4560,13 +4702,13 @@ console.log('[DEBUG] sortedTimelineItems:', sortedTimelineItems.map(item => ({
   categoryName: item.categoryName
 })));
 
-const upcomingItems = React.useMemo(() => {
-  return sortedTimelineItems.filter(item => {
-    if (item.isPaid || item.isTargetMet) return false;
-    if (item.type === 'expense' && !item.rawItem?.isRollover) return false;
-    return true;
-  });
-}, [sortedTimelineItems]);
+// Upcoming Commitments shows only items that still need attention.
+// Once a commitment is paid or its target is met, hide its card from this tray.
+const timelineCommitments = React.useMemo(() => sortedTimelineItems.filter(item => {
+  if (item.type === 'expense' && !item.rawItem?.isRollover) return false;
+  if (item.isPaid || item.isTargetMet) return false;
+  return true;
+}), [sortedTimelineItems]);
 
 
   
@@ -4987,8 +5129,7 @@ const periodStashTotal = wallets.filter(w => !excludedWalletIds.has(`${w.id}-${a
 const grandTotal = categorySummary
   .filter(cat => cat.category !== 'Budee In') // 🟢 Omit inflows from expense total
   .reduce((sum, cat) => sum + cat.total, 0) + periodStashTotal;
-
-const totalSpend = grandTotal;
+const plannedExpenseTotal = getOutstandingPlannedExpenseTotal(activePeriodIndex);
 
       
   
@@ -5062,6 +5203,9 @@ const totalSpend = grandTotal;
 
   // 🟢 SMART REMAINING OVERRIDE (Planning Mode vs Tracking Mode)
   const hasActualIncome = allIncomeTxs.length > 0 || !!actualSalaryByPeriod[activePeriodIndex];
+  // Planned expenses affect projected totals only; live tracking remains transaction-based.
+  const budgetSummaryTotal = grandTotal + (hasActualIncome ? 0 : plannedExpenseTotal);
+  const totalSpend = budgetSummaryTotal;
   const remaining = hasActualIncome ? (netIncome - actualDebitSpend) : (netIncome - totalSpend);
 
   // 🟢 PROGRESS BAR MATH
@@ -5677,6 +5821,26 @@ const totalSpend = grandTotal;
                         </td>
                       </tr>
                     )}
+                    {plannedExpenseTotal > 0 && (
+                      <tr
+                        onClick={() => {
+                          const plannedBreakdown = activePlannedExpenses
+                            .filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId)))
+                            .map(item => ({
+                              id: item.id,
+                              name: item.name,
+                              amount: Number(item.amount) || 0,
+                              type: 'Planned Expense'
+                            }));
+                          setExpandedBreakdownIds(new Set());
+                          setSummaryBreakdownModal({ category: 'Planned Expenses', total: plannedExpenseTotal, breakdown: plannedBreakdown });
+                        }}
+                        className="cursor-pointer hover:bg-indigo-50/50 dark:hover:bg-indigo-900/20 transition-colors group"
+                      >
+                        <td className="p-3 pl-6 font-bold text-gray-700 dark:text-gray-300 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 text-sm transition-colors">Planned Expenses</td>
+                        <td className="p-3 pr-6 text-right font-black text-gray-900 dark:text-gray-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 text-sm transition-colors">{formatCurrency(plannedExpenseTotal)}</td>
+                      </tr>
+                    )}
                   </tbody>
                   <tfoot>
                     <tr className="bg-indigo-50/30 dark:bg-indigo-900/20 border-t-2 border-black">
@@ -5685,7 +5849,7 @@ const totalSpend = grandTotal;
                       </td>
                       <td className="p-3 pr-6 text-right">
                         <span className="text-lg font-black text-indigo-600 dark:text-indigo-400 block leading-tight">
-                          {formatCurrency(grandTotal)}
+                          {formatCurrency(budgetSummaryTotal)}
                         </span>
                         {categorySummary.some(c => c.category === 'Budee In' && c.total > 0) && (
                           <span className="text-[10px] font-bold text-gray-400 dark:text-gray-500 block mt-0.5">
@@ -6217,12 +6381,14 @@ const totalSpend = grandTotal;
           )}
 
 
-      <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(260px,0.82fr)_minmax(0,1.18fr)] gap-6 items-stretch">
+        <div className="min-w-0 min-h-0 space-y-6">
                   {/* ========================================= */}
       {/* 🟢 STASH HORIZONTAL CAROUSEL              */}
       {/* ========================================= */}
       {wallets.length > 0 && (
-        <div className="w-full mt-8 mb-4 relative group">
+        <section className="rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+        <div className="w-full relative group">
           
           {/* COMPACT DASHBOARD HEADER */}
           <div className="flex items-center justify-between pl-2 border-l-4 border-indigo-500 mb-2">
@@ -6242,47 +6408,10 @@ const totalSpend = grandTotal;
             </div>
           </div>
 
-                    {/* 🟢 DESKTOP NAVIGATION BUTTONS */}
-                    <button 
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              const container = document.getElementById('stash-carousel');
-              if (container) {
-                // Guard: Prevent scrolling past 0 (left edge)
-                const target = Math.max(0, container.scrollLeft - 296);
-                container.scrollTo({ left: target, behavior: 'smooth' });
-              }
-            }}
-            className="hidden md:flex absolute left-[-16px] top-[60%] -translate-y-1/2 w-10 h-10 bg-white dark:bg-gray-800 border-2 border-black rounded-full items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-opacity z-30 text-gray-900 dark:text-gray-100 opacity-0 group-hover:opacity-100 hover:bg-gray-50 dark:hover:bg-gray-700"
-            aria-label="Scroll left"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-          </button>
-          
-          <button 
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              const container = document.getElementById('stash-carousel');
-              if (container) {
-                // Guard: Prevent scrolling past the container's max width
-                const maxScroll = container.scrollWidth - container.clientWidth;
-                const target = Math.min(maxScroll, container.scrollLeft + 296);
-                container.scrollTo({ left: target, behavior: 'smooth' });
-              }
-            }}
-            className="hidden md:flex absolute right-[-16px] top-[60%] -translate-y-1/2 w-10 h-10 bg-white dark:bg-gray-800 border-2 border-black rounded-full items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-opacity z-30 text-gray-900 dark:text-gray-100 opacity-0 group-hover:opacity-100 hover:bg-gray-50 dark:hover:bg-gray-700"
-            aria-label="Scroll right"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6"/></svg>
-          </button>
-
-
                     {/* 🟢 HORIZONTAL SWIPE CAROUSEL (Center-staged for mobile) */}
                     <div 
             id="stash-carousel"
-            className="flex overflow-x-auto snap-x snap-mandatory scrollbar-hide py-4 gap-4 px-[calc(50%-120px)] sm:px-2 -mx-2"
+            className="flex max-h-[440px] flex-col overflow-y-auto overflow-x-hidden scrollbar-hide py-3 px-2 gap-4"
           >
             {[...wallets].sort((a, b) => {
               const aIncluded = !excludedWalletIds.has(`${a.id}-${activePeriodIndex}`);
@@ -6338,13 +6467,13 @@ const totalSpend = grandTotal;
               const isTabFunded = tabFundedAmount >= (allocatedAmount - 0.01) && allocatedAmount > 0; 
 
               return (
-                <div key={wallet.id} className="snap-center shrink-0 w-[240px] sm:w-[280px] relative">
+                <div key={wallet.id} className="relative w-full shrink-0">
                   
                   {/* AMBER MENU BUTTON */}
                   {!isReadOnly && (
                     <button 
                       onClick={() => setFlippedStashId(isFlipped ? null : wallet.id)}
-                      className="absolute -top-[8px] -right-[8px] w-7 h-7 bg-amber-400 hover:bg-amber-500 text-black border-2 border-black rounded-full flex items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:shadow-none active:translate-x-[2px] active:translate-y-[2px] transition-all z-20"
+                      className="absolute top-2 right-2 w-7 h-7 bg-amber-400 hover:bg-amber-500 text-black border-2 border-black rounded-full flex items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:shadow-none active:translate-x-[2px] active:translate-y-[2px] transition-all z-20"
                       title={isFlipped ? "Close options" : "Options"}
                     >
                       {isFlipped ? <X className="w-3.5 h-3.5 stroke-[3]" /> : <Menu className="w-3.5 h-3.5 stroke-[3]" />}
@@ -6353,7 +6482,7 @@ const totalSpend = grandTotal;
 
                   {/* CARD BODY */}
                   <div 
-                    className={`h-[110px] p-4 rounded-[1.25rem] border-[3px] border-black flex flex-col justify-center transition-all ${
+                    className={`h-[110px] p-4 pr-12 rounded-[1.25rem] border-[3px] border-black flex flex-col justify-center transition-all ${
                       isIncluded && !isFlipped
                         ? 'bg-white dark:bg-gray-800 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]' 
                         : isFlipped
@@ -6439,37 +6568,68 @@ const totalSpend = grandTotal;
             })}
           </div>
         </div>
+        </section>
       )}
 
 
 
 
-<div className="w-full space-y-8">
-    {/* BLOCK 1: UPCOMING */}
-    {upcomingItems.length > 0 && (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between pl-2">
-        <h3 className="text-xs font-black text-gray-400 uppercase tracking-widest">
-          Upcoming Commitments
-        </h3>
-        {/* Optional: Small top-right toggle */}
-        {upcomingItems.length > 1 && (
-          <button
-            type="button"
-            onClick={() => setIsUpcomingExpanded(!isUpcomingExpanded)}
-            className="text-[9px] font-black uppercase tracking-widest text-indigo-500 bg-indigo-50 dark:bg-indigo-900/20 px-2 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 transition-colors"
-          >
-            {isUpcomingExpanded ? 'Show Less' : 'View All'}
-          </button>
-        )}
-      </div>
+        {/* PLANNED EXPENSES TRAY — independent from dated timeline commitments. */}
+        <section className="rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+          <div className="mb-3 flex items-center justify-between gap-2 border-l-4 border-amber-400 pl-3">
+            <div>
+              <h3 className="text-xs font-black uppercase tracking-widest text-gray-900 dark:text-gray-100">Planned Expenses</h3>
+              <p className="mt-1 text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                {formatCurrency(activePlannedExpenses.filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId))).reduce((sum, item) => sum + (Number(item.amount) || 0), 0))} outstanding
+              </p>
+            </div>
+            <button type="button" onClick={() => { resetPlannedExpenseForm(); setShowPlannedExpenses(true); }} disabled={isReadOnly} className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-black bg-amber-400 text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] disabled:opacity-40" aria-label="Add planned expense"><Plus className="h-4 w-4 stroke-[3]" /></button>
+          </div>
+          <div className="space-y-2">
+            {activePlannedExpenses.length === 0 ? (
+              <div className="rounded-xl border-2 border-dashed border-gray-300 px-3 py-5 text-center text-[11px] font-semibold text-gray-400">No planned expenses yet.</div>
+            ) : activePlannedExpenses.map(item => {
+              const isRecorded = !!item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId);
+              return (
+                <div key={item.id} className={`rounded-xl border-2 border-black p-3 transition-colors ${isRecorded ? 'bg-gray-100/80 dark:bg-gray-800/70 opacity-75' : 'bg-white dark:bg-gray-800'}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2"><p className="break-words text-xs font-black text-gray-900 dark:text-gray-100">{item.name}</p><span className={`rounded border border-black px-1.5 py-0.5 text-[8px] font-black uppercase ${isRecorded ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}`}>{isRecorded ? 'Recorded' : 'Planned'}</span></div>
+                      <p className="mt-1 text-[10px] font-bold text-gray-500">{formatCurrency(Number(item.amount) || 0)}{item.dueDate ? ` · Due ${new Date(`${item.dueDate}T00:00:00`).toLocaleDateString()}` : ' · No date set'}</p>
+                    </div>
+                    {!isReadOnly && <div className="flex shrink-0 gap-1"><button type="button" onClick={() => { editPlannedExpense(item); setShowPlannedExpenses(true); }} className="rounded-md border border-black p-1" title="Edit planned expense"><Pencil className="h-3 w-3" /></button><button type="button" onClick={() => deletePlannedExpense(item.id)} className="rounded-md border border-black p-1 text-red-600" title="Delete planned expense"><Trash2 className="h-3 w-3" /></button></div>}
+                  </div>
+                  {!isRecorded && !isReadOnly && <div className="mt-2 flex gap-2"><select value={plannedExpenseAccountId} onChange={e => setPlannedExpenseAccountId(e.target.value)} className="min-w-0 flex-1 rounded-lg border-2 border-black bg-white px-2 py-1.5 text-[10px] font-bold dark:bg-gray-900"><option value="">Payment account</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.bank}</option>)}</select><button type="button" onClick={() => recordPlannedExpensePayment(item)} disabled={recordingPlannedExpenseId === item.id} className="shrink-0 rounded-lg border-2 border-black bg-emerald-400 px-2 py-1.5 text-[9px] font-black uppercase text-black disabled:opacity-50">{recordingPlannedExpenseId === item.id ? 'Saving…' : 'Record'}</button></div>}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+        </div>
 
-      <div className="flex flex-col gap-1 pl-4 ml-6 border-l-2 border-dashed border-gray-300 dark:border-gray-700 transition-all duration-300">
-        {(isUpcomingExpanded ? upcomingItems : upcomingItems.slice(0, 1)).map(item => (
+        {/* TIMELINE TRAY — constrained to the left column's grid-row height. */}
+        <section className="min-w-0 min-h-0 overflow-hidden rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-l-4 border-indigo-500 pl-3">
+            <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-gray-900 dark:text-gray-100">{timelinePage === 'upcoming' ? 'Upcoming Commitments' : 'Daily Ledger'}</h3>
+            <div className="flex rounded-lg border-2 border-black bg-gray-100 p-0.5 dark:bg-gray-800">
+              <button type="button" onClick={() => setTimelinePage('upcoming')} className={`rounded-md px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wide ${timelinePage === 'upcoming' ? 'bg-indigo-600 text-white' : 'text-gray-500'}`}>Upcoming</button>
+              <button type="button" onClick={() => setTimelinePage('ledger')} className={`rounded-md px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wide ${timelinePage === 'ledger' ? 'bg-indigo-600 text-white' : 'text-gray-500'}`}>Daily Ledger</button>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pl-1 pr-1">
+          {timelinePage === 'upcoming' && <div className="w-full space-y-8">
+    {/* BLOCK 1: UPCOMING */}
+    {timelineCommitments.length === 0 && (
+      <div className="rounded-xl border-2 border-dashed border-gray-300 px-4 py-10 text-center text-xs font-semibold text-gray-400">No commitments for this paycheck yet.</div>
+    )}
+    {timelineCommitments.length > 0 && (
+    <div className="space-y-3">
+      <div className="flex flex-col gap-1 pl-12 ml-6 border-l-2 border-dashed border-gray-300 dark:border-gray-700 transition-all duration-300">
+        {timelineCommitments.map(item => (
           <TimelineCard 
             key={item.id} 
             item={item} 
-            isSettled={false}
+            isSettled={!!item.isPaid || !!item.isTargetMet}
             onPay={() => handleTimelinePay(item)}
             onInfo={(subId) => handleTimelineInfo(item, subId)}
             onDelete={() => {
@@ -6524,19 +6684,7 @@ const totalSpend = grandTotal;
         ))}
       </div>
 
-            {/* 🟢 THE EXPAND BUTTON */}
-            {!isUpcomingExpanded && upcomingItems.length > 1 && (
-        <div className="pl-10 mt-1">
-          <button
-            type="button"
-            onClick={() => setIsUpcomingExpanded(true)}
-            className="w-full py-2.5 flex items-center justify-center gap-2 border-2 border-dashed border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 rounded-[1.25rem] text-[10px] font-black text-amber-700 dark:text-amber-500 hover:text-amber-900 hover:border-amber-400 hover:bg-amber-200 dark:hover:bg-amber-900/40 dark:hover:text-amber-400 dark:hover:border-amber-500 transition-all uppercase tracking-widest"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-            View {upcomingItems.length - 1} more upcoming {upcomingItems.length - 1 === 1 ? 'item' : 'items'}
-          </button>
-        </div>
-      )}
+
 
     </div>
   )}
@@ -6610,29 +6758,18 @@ const totalSpend = grandTotal;
     */}
 </div>
 
+          }
+          {timelinePage === 'ledger' && <>
                         {/* 🟢 DAILY CASH FLOW LEDGER ACCORDIONS */}
+      {dailyLedger.length === 0 && (
+        <div className="rounded-xl border-2 border-dashed border-gray-300 px-4 py-10 text-center text-xs font-semibold text-gray-400">No cash flow entries for this paycheck yet.</div>
+      )}
       {dailyLedger.length > 0 && (
-        <div className="mt-8 space-y-4">
-          
-          <div className="flex items-center justify-between pl-2">
-            <h3 className="text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-2">
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-              Daily Cash Flow Ledger
-            </h3>
-            {dailyLedger.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setIsLedgerExpanded(!isLedgerExpanded)}
-                className="text-[9px] font-black uppercase tracking-widest text-gray-500 bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded-md border border-gray-200 dark:border-gray-700 transition-colors hover:text-gray-900 dark:hover:text-gray-100"
-              >
-                {isLedgerExpanded ? 'Show Less' : 'View All'}
-              </button>
-            )}
-          </div>
+        <div className="mt-2 space-y-4">
           
           <div className="flex flex-col gap-4 pl-4 border-l-2 border-solid border-gray-200 dark:border-gray-800">
             {/* 🟢 SLICE THE ARRAY IF COLLAPSED */}
-            {(isLedgerExpanded ? dailyLedger : dailyLedger.slice(0, 1)).map((dayGroup) => {
+            {dailyLedger.map((dayGroup) => {
               const bucketId = `day-${dayGroup.dateStr}`;
               const isExpanded = expandedLedgerIds.has(bucketId);
 
@@ -6740,21 +6877,12 @@ const totalSpend = grandTotal;
               );
             })}
           </div>
-            {/* 🟢 THE LEDGER EXPAND BUTTON */}
-            {!isLedgerExpanded && dailyLedger.length > 1 && (
-            <div className="pl-6 mt-2">
-              <button
-                type="button"
-                onClick={() => setIsLedgerExpanded(true)}
-                className="w-full py-2.5 flex items-center justify-center gap-2 border-2 border-dashed border-gray-300 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/30 rounded-[1.25rem] text-[10px] font-black text-gray-500 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 transition-all uppercase tracking-widest"
-              >
-                <ChevronDown className="w-3.5 h-3.5" />
-                View {dailyLedger.length - 1} earlier {dailyLedger.length - 1 === 1 ? 'day' : 'days'}
-              </button>
-            </div>
-          )}
         </div>
       )}
+          </>}
+          </div>
+        </section>
+      </div>
 
 
 
@@ -6847,7 +6975,6 @@ const totalSpend = grandTotal;
             }
           });
         })()}
-      </div>
 
       
 
@@ -8922,6 +9049,84 @@ const { data: creditTx, error: creditError } = await createTransaction({
           </Portal>
         );
       })()}
+
+
+      {showPlannedExpenses && (
+        <Portal>
+          <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-black/60 p-3 backdrop-blur-sm" onClick={() => setShowPlannedExpenses(false)}>
+            <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border-4 border-black bg-white p-5 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] dark:bg-gray-900" onClick={e => e.stopPropagation()}>
+              <div className="mb-4 flex items-start justify-between gap-3 border-b-2 border-black pb-3">
+                <div>
+                  <h2 className="text-lg font-black uppercase tracking-tight text-gray-900 dark:text-white">Planned Expenses</h2>
+                  <p className="mt-1 text-xs font-semibold text-gray-500">{selectedMonth} {selectedYear} · Paycheck {activePeriodIndex}</p>
+                </div>
+                <button type="button" onClick={() => setShowPlannedExpenses(false)} className="rounded-lg border-2 border-black p-1.5 text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800" aria-label="Close planned expenses"><X className="h-4 w-4" /></button>
+              </div>
+
+              <div className="mb-5 space-y-2">
+                {activePlannedExpenses.length === 0 ? (
+                  <div className="rounded-xl border-2 border-dashed border-gray-300 p-5 text-center text-sm font-semibold text-gray-400">No planned expenses for this paycheck yet.</div>
+                ) : activePlannedExpenses.map(item => {
+                  const isRecorded = !!item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId);
+                  return (
+                    <div key={item.id} className="rounded-xl border-2 border-black p-3 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="break-words text-sm font-black text-gray-900 dark:text-white">{item.name}</p>
+                            <span className={`rounded border border-black px-2 py-0.5 text-[9px] font-black uppercase ${isRecorded ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}`}>{isRecorded ? 'Recorded' : 'Planned'}</span>
+                          </div>
+                          <p className="mt-1 text-xs font-bold text-gray-500">{formatCurrency(Number(item.amount) || 0)}{item.dueDate ? ` · Due ${new Date(`${item.dueDate}T00:00:00`).toLocaleDateString()}` : ''}</p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!isRecorded && <button type="button" onClick={() => editPlannedExpense(item)} className="rounded-lg border-2 border-black p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="Edit planned expense"><Pencil className="h-3.5 w-3.5" /></button>}
+                          <button type="button" onClick={() => deletePlannedExpense(item.id)} className="rounded-lg border-2 border-black p-1.5 text-red-600 hover:bg-red-50" title="Delete planned expense"><Trash2 className="h-3.5 w-3.5" /></button>
+                        </div>
+                      </div>
+                      {!isRecorded && (
+                        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                          <select value={plannedExpenseAccountId} onChange={e => setPlannedExpenseAccountId(e.target.value)} className="min-w-0 flex-1 rounded-lg border-2 border-black bg-white px-2 py-2 text-xs font-bold dark:bg-gray-800">
+                            <option value="">Select payment account</option>
+                            {accounts.map(account => <option key={account.id} value={account.id}>{account.bank}</option>)}
+                          </select>
+                          <button type="button" onClick={() => recordPlannedExpensePayment(item)} disabled={recordingPlannedExpenseId === item.id} className="rounded-lg border-2 border-black bg-emerald-500 px-3 py-2 text-xs font-black uppercase text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:bg-emerald-400 disabled:opacity-50">{recordingPlannedExpenseId === item.id ? 'Recording…' : 'Record Payment'}</button>
+                        </div>
+                      )}
+                      {isRecorded && (
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <p className="text-[10px] font-bold text-green-700 dark:text-green-400">Payment recorded. This planned item remains saved.</p>
+                          {onTransactionClick && (() => {
+                            const linkedTransaction = (transactions || []).find((tx: any) => tx.id === item.recordedTransactionId);
+                            return linkedTransaction ? (
+                              <button type="button" onClick={() => onTransactionClick(linkedTransaction)} className="shrink-0 text-[10px] font-black uppercase text-indigo-600 underline dark:text-indigo-400">View Transaction</button>
+                            ) : null;
+                          })()}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="rounded-xl border-2 border-black bg-gray-50 p-3 dark:bg-gray-800">
+                <h3 className="mb-3 text-xs font-black uppercase tracking-widest">{editingPlannedExpenseId ? 'Edit Planned Expense' : 'Add Planned Expense'}</h3>
+                <div className="space-y-2">
+                  <input value={plannedExpenseName} onChange={e => setPlannedExpenseName(e.target.value)} placeholder="Expense name" className="w-full rounded-lg border-2 border-black bg-white px-3 py-2 text-sm font-bold dark:bg-gray-900" />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input type="number" min="0.01" step="0.01" value={plannedExpenseAmount} onChange={e => setPlannedExpenseAmount(e.target.value)} placeholder="Amount" className="w-full rounded-lg border-2 border-black bg-white px-3 py-2 text-sm font-bold dark:bg-gray-900" />
+                    <input type="date" aria-label="Due date (optional)" title="Due date (optional)" value={plannedExpenseDueDate} onChange={e => setPlannedExpenseDueDate(e.target.value)} className="w-full min-w-0 rounded-lg border-2 border-black bg-white px-2 py-2 text-sm font-bold dark:bg-gray-900" />
+                  </div>
+                  <div className="flex gap-2">
+                    {editingPlannedExpenseId && <button type="button" onClick={resetPlannedExpenseForm} className="flex-1 rounded-lg border-2 border-black bg-white px-3 py-2 text-xs font-black uppercase dark:bg-gray-900">Cancel Edit</button>}
+                    <button type="button" disabled={!plannedExpenseName.trim() || !(Number(plannedExpenseAmount) > 0)} onClick={savePlannedExpense} className="flex-1 rounded-lg border-2 border-black bg-amber-400 px-3 py-2 text-xs font-black uppercase text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] disabled:opacity-40">{editingPlannedExpenseId ? 'Save Changes' : 'Add to Paycheck'}</button>
+                  </div>
+                </div>
+              </div>
+              <p className="mt-3 text-[10px] font-semibold text-gray-500">Planned amounts are saved with this paycheck but are not included in actual spending. Recording payment creates a real transaction.</p>
+            </div>
+          </div>
+        </Portal>
+      )}
 
       {/* 🟢 RECEIPT PREVIEW OVERLAY */}
       {previewReceiptUrl && (
