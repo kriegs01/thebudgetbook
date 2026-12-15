@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useNavigate } from 'react-router-dom';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { BudgetItem, Account, Biller, PaymentSchedule, CategorizedSetupItem, SavedBudgetSetup, BudgetCategory, Installment, Wallet } from '../types';
-import { Plus, Check, ChevronDown, Trash2, Save, Wallet as WalletIcon, ArrowLeft, Upload, ZoomIn, Eye, ZoomOut, Download, CheckCircle2, X, AlertTriangle, Info, Archive, RotateCcw, List, Hand, Sparkles, ReceiptText, ArrowDownToLine, BanknoteArrowDown, ChartPie, Menu, Pencil } from 'lucide-react';
+import { Plus, ChartPie, Check, ChevronDown, Trash2, Save, Wallet as WalletIcon, ArrowLeft, Upload, ZoomIn, Eye, ZoomOut, Download, CheckCircle2, X, AlertTriangle, Info, Archive, RotateCcw, List, Hand, Sparkles, ReceiptText, ArrowDownToLine, BanknoteArrowDown, Menu, Pencil } from 'lucide-react';
 import { PinProtectedAction } from '../src/components/PinProtectedAction';
 import { createBudgetSetupFrontend, updateBudgetSetupFrontend } from '../src/services/budgetSetupsService';
 import { createTransaction, getAllTransactions, updateTransaction, updateTransactionAndSyncSchedule, createPaymentScheduleTransaction, uploadTransactionReceipt, getTransactionsByPaymentSchedule, getReceiptSignedUrl, deleteTransactionAndRevertSchedule, getAllStashTransactions, createTransfer } from '../src/services/transactionsService';
@@ -29,6 +29,7 @@ import { fetchPaySchedules } from '../src/services/payScheduleService';
 import { SandboxView } from '../src/components/SandboxView';
 import { processBudeeTransaction } from '../src/services/budeeService';
 import { determineItemPeriod } from '../src/utils/budgetEngine';
+import { findPaycheckIncomeForTab, getPaycheckDateWindow, getUserTransactions, isPrimaryPaycheckIncome } from '../src/utils/paycheckCalculations';
 import { processCreditAccount } from '../src/utils/statementAggregator';
 import { generateCreditBuckets, getBucketForMonth } from '../src/utils/bucketEngine';
 import { getCreditStatementTotal } from '../src//utils/creditEngines/creditEngineRouter';
@@ -555,7 +556,7 @@ const TimelineCard = ({
                       </span>
                     ) : (
                       <span className="text-[10px] font-black text-green-600 flex items-center gap-1 uppercase tracking-wider">
-                        <Check className="w-3 h-3" /> Settled
+                        <Check className="w-3 h-3" /> Paid
                       </span>
                     )}
                     
@@ -810,6 +811,7 @@ console.log("Budget Setup Categories:", (categories || []).map(c => c?.name));
 
 const { getAccentClasses } = useTheme();
 const { userProfile: authProfile } = useAuth();
+const currentUserId = authProfile?.user_id || userProfile?.user_id || authProfile?.id || userProfile?.id;
 
 const isMobile = useMediaQuery('(max-width: 767px)');
 const [view, setView] = useState<'summary' | 'setup'>('summary');
@@ -862,8 +864,7 @@ const [creditStatements, setCreditStatements] = useState<any[]>([]);
 
 const [showSandbox, setShowSandbox] = useState(false);
 
-const [isUpcomingExpanded, setIsUpcomingExpanded] = useState(false);
-const [isLedgerExpanded, setIsLedgerExpanded] = useState(false); // 🟢 ADD THIS
+const [timelinePage, setTimelinePage] = useState<'upcoming' | 'ledger'>('upcoming');
 
 
 
@@ -939,6 +940,16 @@ const creditBudgetAccounts = React.useMemo(() => {
 const effectiveCategories = React.useMemo(() => {
   const list = [...(categories || [])];
   
+  // 🟢 NEW: Force inject 'Fixed' so rollovers always have a home in the UI!
+  if (!list.some(c => c?.name === 'Fixed')) {
+    list.push({
+      id: 'system-fixed-category',
+      name: 'Fixed',
+      active: true,
+      flexiMode: false
+    });
+  }
+
   if (!list.some(c => c?.name === 'Credit')) {
     list.push({
       id: 'system-credit-category',
@@ -947,6 +958,7 @@ const effectiveCategories = React.useMemo(() => {
       flexiMode: false
     });
   }
+  // ... rest of the code ...
   
     // 🟢 Inject Budee In (Receivables) and Budee Out (Payables)
     if (!list.some(c => c?.name === 'Budee Out')) {
@@ -976,13 +988,18 @@ const effectiveCategories = React.useMemo(() => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
     
-    // 🟢 THE PHANTOM FIX: Force the Budget page to pull fresh data from the DB 
-  // every time it opens so it doesn't accidentally overwrite your newly pushed rollovers!
-  useEffect(() => {
-    if (onReloadSetups) {
-      onReloadSetups();
-    }
-  }, [selectedMonth, selectedYear, onReloadSetups]);
+// 🟢 THE PHANTOM FIX: Reload setups on month/year change — but NEVER while a
+// local edit's auto-save is still pending, or it will clobber the toggle.
+useEffect(() => {
+  if (onReloadSetups && !autoSaveTimeoutRef.current) {
+    onReloadSetups();
+  }
+}, [selectedMonth, selectedYear, onReloadSetups]);
+
+// 🟢 NEW: Also reload transactions when switching months to prevent stale state
+useEffect(() => {
+  reloadTransactions();
+}, [selectedMonth, selectedYear]);
 
 
   useEffect(() => {
@@ -1175,70 +1192,48 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
     if (!transactions || transactions.length === 0) return [];
 
     const currentMonthIdx = MONTHS.indexOf(selectedMonth);
+    const userTransactions = getUserTransactions(transactions, currentUserId);
 
-    // 🟢 NEW: Default the boundaries to span the ENTIRE selected month!
-    let startBoundary = new Date(selectedYear, currentMonthIdx, 1);
+    // The scheduled dates are only a fallback until the actual paycheck income
+    // is recorded. Once recorded, the actual income date anchors the period.
+    const scheduledPeriod = currentPeriods[activePeriodIndex - 1];
+    let startBoundary = new Date(
+      scheduledPeriod?.startDate || new Date(selectedYear, currentMonthIdx, 1)
+    );
     startBoundary.setHours(0, 0, 0, 0);
-    
-    let endBoundary = new Date(selectedYear, currentMonthIdx + 1, 0); // Last day of the month
-    endBoundary.setHours(23, 59, 59, 999);
 
-    // Helper to find the specific income drop for any given tab
-    const getIncomeForTab = (tabIndex: number) => {
-      const pName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][tabIndex - 1] 
-        ? `${['First', 'Second', 'Third', 'Fourth', 'Fifth'][tabIndex - 1]} Paycheck` 
-        : `Paycheck ${tabIndex}`;
-      const targetLabel = `Income - ${selectedMonth} (${pName})`;
-      const legacyLabel = tabIndex === 1 ? '1/2' : '2/2';
-      
-      const tabBoundaryStart = new Date(currentPeriods[tabIndex - 1]?.startDate || startBoundary);
-      tabBoundaryStart.setHours(0,0,0,0);
-      const tabBoundaryEnd = new Date(currentPeriods[tabIndex - 1]?.endDate || endBoundary);
-      tabBoundaryEnd.setHours(23,59,59,999);
+    const scheduledEnd = new Date(
+      scheduledPeriod?.endDate || new Date(selectedYear, currentMonthIdx + 1, 0)
+    );
+    scheduledEnd.setHours(23, 59, 59, 999);
 
-      return transactions.filter(tx => {
-        const txDate = new Date(tx.date);
-        if (txDate.getFullYear() !== selectedYear || txDate.getMonth() !== currentMonthIdx) return false;
+    const currentTabIncomes = findPaycheckIncomeForTab(
+      userTransactions,
+      selectedMonth,
+      selectedYear,
+      activePeriodIndex,
+      startBoundary,
+      scheduledEnd,
+      currentUserId
+    );
 
-        const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
-        const nameLower = (tx.name || '').trim().toLowerCase();
-        
-        const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income' || tx.transaction_type === 'income';
-
-        if (!isPrimaryIncome) return false;
-
-        if (isTaggedIncome) {
-          return tx.notes === targetLabel || tx.notes.includes(`- ${legacyLabel}`);
-        }
-        
-        return txDate >= tabBoundaryStart && txDate <= tabBoundaryEnd;
-      }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    };
-
-    // 1. Anchor the START date to the exact day the current income arrived
-    const currentTabIncomes = getIncomeForTab(activePeriodIndex);
     if (currentTabIncomes.length > 0) {
       startBoundary = new Date(currentTabIncomes[0].date);
-      startBoundary.setHours(0, 0, 0, 0); 
-    } else if (currentPeriods[activePeriodIndex - 1]) {
-      // Fallback if no income logged yet: use the scheduled start date
-      startBoundary = new Date(currentPeriods[activePeriodIndex - 1].startDate);
       startBoundary.setHours(0, 0, 0, 0);
     }
 
-    // 2. 🟢 THE FIX: Only cut the END date short if the NEXT income has actually arrived!
-    if (activePeriodIndex < currentPeriods.length) {
-      const nextTabIncomes = getIncomeForTab(activePeriodIndex + 1);
-      if (nextTabIncomes.length > 0) {
-        endBoundary = new Date(nextTabIncomes[0].date);
-        endBoundary.setHours(0, 0, 0, 0);
-        endBoundary = new Date(endBoundary.getTime() - 1); 
-      }
-      // If nextTabIncomes is empty, endBoundary stays at the end of the month!
-    }
+    // Additional income records assigned to this same paycheck do not start
+    // a new period. Only the next distinct paycheck assignment closes it.
+    const currentPaycheckAssignment = currentTabIncomes[0]?.notes || undefined;
+    const { endBoundary } = getPaycheckDateWindow(
+      userTransactions,
+      startBoundary,
+      currentUserId,
+      currentPaycheckAssignment
+    );
 
     // 3. Filter transactions strictly within these dynamic boundaries
-    const periodTransactions = transactions.filter(tx => {
+    const periodTransactions = userTransactions.filter(tx => {
       const txDate = new Date(tx.date);
       return txDate >= startBoundary && txDate <= endBoundary;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -1294,7 +1289,7 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
       }
   
       return Object.values(groups).sort((a, b) => b.date.getTime() - a.date.getTime());
-    }, [transactions, activePeriodIndex, currentPeriods, accounts, selectedMonth, selectedYear]);
+    }, [transactions, activePeriodIndex, currentPeriods, accounts, selectedMonth, selectedYear, currentUserId]);
   
 
    
@@ -1327,6 +1322,12 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
                 
                 let targetPeriod = determineItemPeriod({ ...item, ...linkedBiller, ...linkedInstallment }, currentPeriods, selectedMonth, selectedYear);
     
+// 🟢 GEMINI FIX: Force rollovers to the exact tab they were pushed to!
+if (item.isRollover && item.amountsByPeriod && Object.keys(item.amountsByPeriod).length > 0) {
+  const rolloverTab = parseInt(Object.keys(item.amountsByPeriod)[0], 10);
+  if (!isNaN(rolloverTab)) targetPeriod = rolloverTab;
+}
+
                 // 🟢 FOOLPROOF BYPASS: If it is a manual item, strictly use its stamped data!
                 if (!linkedBiller && !linkedInstallment) {
                   // Check the amountsByPeriod stamp first (100% reliable)
@@ -1581,6 +1582,11 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
         Object.entries(unifiedSetup.data).filter(([key]) => !key.startsWith('_'))
       );
       const incomingData = injectActiveBillers(rawData);
+      // Preserve planned expenses as setup metadata; they are intentionally excluded
+      // from the regular category/budget-spend aggregator.
+      if (Array.isArray(unifiedSetup.data._plannedExpenses)) {
+        (incomingData as any)._plannedExpenses = unifiedSetup.data._plannedExpenses;
+      }
       
       setSetupData(incomingData);
       setProjectedSalary(unifiedSetup.data._projectedSalary ?? '11000');
@@ -1597,6 +1603,7 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
     } else if (setupsForMonth.length > 0) {
       // 🟡 PATH B: LAZY MERGE with auto-injected active billers
       const mergedData: { [key: string]: CategorizedSetupItem[] } = {};
+      const mergedPlannedExpenses: any[] = [];
       const mergedProjected: Record<number, string> = {};
       const mergedActual: Record<number, string> = {};
       
@@ -1610,6 +1617,14 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
             mergedActual[periodIndex] = setup.data._actualSalary;
         }
  
+        if (Array.isArray(setup.data._plannedExpenses)) {
+          setup.data._plannedExpenses.forEach((item: any) => {
+            if (!mergedPlannedExpenses.some(existing => existing.id === item.id)) {
+              mergedPlannedExpenses.push({ ...item, periodIndex: item.periodIndex || periodIndex });
+            }
+          });
+        }
+
         Object.entries(setup.data).forEach(([category, items]) => {
           if (category.startsWith('_') || !Array.isArray(items)) return;
           if (!mergedData[category]) mergedData[category] = [];
@@ -1643,6 +1658,7 @@ const [activePeriodIndex, setActivePeriodIndex] = useState<number>(1);
 
 
       const finalMergedData = injectActiveBillers(mergedData);
+      if (mergedPlannedExpenses.length > 0) (finalMergedData as any)._plannedExpenses = mergedPlannedExpenses;
       setSetupData(finalMergedData);
       
       setProjectedSalaryByPeriod(mergedProjected);
@@ -2277,6 +2293,15 @@ const getFrozenCycleAmount = (account: Account): number => {
   });
   const [transactionFormData, setTransactionFormData] = useState(getDefaultTransactionFormData());
 
+  // Planned expenses are stored inside the saved paycheck setup, but are kept out of the normal budget aggregator.
+  const [showPlannedExpenses, setShowPlannedExpenses] = useState(false);
+  const [plannedExpenseName, setPlannedExpenseName] = useState('');
+  const [plannedExpenseAmount, setPlannedExpenseAmount] = useState('');
+  const [plannedExpenseDueDate, setPlannedExpenseDueDate] = useState('');
+  const [plannedExpenseAccountId, setPlannedExpenseAccountId] = useState(accounts.find(a => a.type === 'Debit')?.id || accounts[0]?.id || '');
+  const [editingPlannedExpenseId, setEditingPlannedExpenseId] = useState<string | null>(null);
+  const [recordingPlannedExpenseId, setRecordingPlannedExpenseId] = useState<string | null>(null);
+
   const [showSalaryModal, setShowSalaryModal] = useState(false);
   const [showIncomeRecordsModal, setShowIncomeRecordsModal] = useState(false);
   const [salaryFormData, setSalaryFormData] = useState({
@@ -2824,6 +2849,17 @@ const getFrozenCycleAmount = (account: Account): number => {
     }
   };
 
+  // Outstanding planned expenses are projections until their payment is recorded.
+  // Keep them separate from transaction-based actual spending.
+  const getOutstandingPlannedExpenseTotal = (period: number) =>
+    ((setupData._plannedExpenses || []) as (CategorizedSetupItem & {
+      periodIndex?: number;
+      recordedTransactionId?: string | null;
+    })[])
+      .filter(item => (item.periodIndex || 1) === period)
+      .filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId)))
+      .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+
   const autoSave = useCallback(async () => {
     if (view !== 'setup') return;
     
@@ -2949,7 +2985,7 @@ const getFrozenCycleAmount = (account: Account): number => {
       }, 0);
 
 
-      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal;
+      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal + getOutstandingPlannedExpenseTotal(period);
 
     });
 
@@ -3100,7 +3136,7 @@ const getFrozenCycleAmount = (account: Account): number => {
         }
     
     
-  }, [view, setupData, projectedSalary, actualSalary, projectedSalaryByPeriod, actualSalaryByPeriod, selectedMonth, selectedYear, selectedTiming, savedSetups, excludedInstallmentIds, excludedWalletIds, excludedCreditIds, wallets, getStashAggregates, onReloadSetups, installments, getPaymentSchedule, shouldShowInstallment, transactions, creditBudgetAccounts, currentPeriods, billers, processedBudgetMap]);
+  }, [view, setupData, projectedSalary, actualSalary, projectedSalaryByPeriod, actualSalaryByPeriod, selectedMonth, selectedYear, selectedTiming, savedSetups, excludedInstallmentIds, excludedWalletIds, excludedCreditIds, wallets, getStashAggregates, onReloadSetups, installments, getPaymentSchedule, shouldShowInstallment, transactions, creditBudgetAccounts, currentPeriods, billers, processedBudgetMap, currentUserId]);
 
   const triggerAutoSave = useCallback(() => {
     if (autoSaveTimeoutRef.current) {
@@ -3120,12 +3156,19 @@ const getFrozenCycleAmount = (account: Account): number => {
   // 🟢 Added creditOverrides to the array above
 
 
-  useEffect(() => {
+   useEffect(() => {
     return () => {
       if (autoSaveTimeoutRef.current) {
         clearTimeout(autoSaveTimeoutRef.current);
       }
     };
+  }, []);
+
+  // 🟢 NEW: Refresh the local transaction cache when any page deletes/updates transactions
+  useEffect(() => {
+    const handleTxUpdated = () => { reloadTransactions(); };
+    window.addEventListener('transactions_updated', handleTxUpdated);
+    return () => window.removeEventListener('transactions_updated', handleTxUpdated);
   }, []);
 
   const [syncSlot, setSyncSlot] = useState<HTMLElement | null>(null);
@@ -3145,15 +3188,21 @@ const getFrozenCycleAmount = (account: Account): number => {
   
 
   const handleSetupToggle = (category: string, id: string) => {
-
-
-    setSetupData(prev => ({
+  // 🟢 Use functional update to guarantee we work with the latest state
+  setSetupData(prev => {
+    const updatedCategoryItems = prev[category].map(item =>
+      item.id === id ? { ...item, included: !item.included } : item
+    );
+    return {
       ...prev,
-      [category]: prev[category].map(item => 
-        item.id === id ? { ...item, included: !item.included } : item
-      )
-    }));
-  };
+      [category]: updatedCategoryItems
+    };
+  });
+  // 🟢 FIX: Let the useEffect (which watches setupData) handle the save.
+  // Direct autoSave() call uses stale closure data and overwrites the toggle!
+  // The useEffect at line ~1195 will trigger triggerAutoSave() with the correct data.
+};
+
 
   const handleSetupUpdate = (category: string, id: string, field: keyof CategorizedSetupItem, value: any) => {
     setSetupData(prev => ({
@@ -3204,6 +3253,114 @@ const getFrozenCycleAmount = (account: Account): number => {
         setConfirmModal(prev => ({ ...prev, show: false }));
       }
     });
+  };
+
+  const plannedExpenses = (setupData._plannedExpenses || []) as (CategorizedSetupItem & {
+    isPlannedExpense?: boolean;
+    periodIndex?: number;
+    dueDate?: string;
+    recordedTransactionId?: string | null;
+  })[];
+
+  const activePlannedExpenses = plannedExpenses.filter(item => (item.periodIndex || 1) === activePeriodIndex);
+
+  const resetPlannedExpenseForm = () => {
+    setPlannedExpenseName('');
+    setPlannedExpenseAmount('');
+    setPlannedExpenseDueDate('');
+    setPlannedExpenseAccountId(accounts.find(a => a.type === 'Debit')?.id || accounts[0]?.id || '');
+    setEditingPlannedExpenseId(null);
+  };
+
+  const savePlannedExpense = () => {
+    const name = plannedExpenseName.trim();
+    const amount = Number(plannedExpenseAmount);
+    if (!name || !Number.isFinite(amount) || amount <= 0) return;
+
+    setSetupData(prev => {
+      const current = (prev._plannedExpenses || []) as any[];
+      if (editingPlannedExpenseId) {
+        return {
+          ...prev,
+          _plannedExpenses: current.map(item => item.id === editingPlannedExpenseId
+            ? { ...item, name, amount: String(amount), dueDate: plannedExpenseDueDate || null }
+            : item)
+        };
+      }
+
+      const newItem = {
+        id: `planned-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        amount: String(amount),
+        included: true,
+        isPlannedExpense: true,
+        periodIndex: activePeriodIndex,
+        timing: selectedTiming,
+        dueDate: plannedExpenseDueDate || null,
+        recordedTransactionId: null
+      };
+      return { ...prev, _plannedExpenses: [...current, newItem] };
+    });
+    resetPlannedExpenseForm();
+  };
+
+  const editPlannedExpense = (item: any) => {
+    setEditingPlannedExpenseId(item.id);
+    setPlannedExpenseName(item.name || '');
+    setPlannedExpenseAmount(String(item.amount || ''));
+    setPlannedExpenseDueDate(item.dueDate || '');
+  };
+
+  const deletePlannedExpense = (itemId: string) => {
+    setSetupData(prev => ({
+      ...prev,
+      _plannedExpenses: (prev._plannedExpenses || []).filter((item: any) => item.id !== itemId)
+    }));
+    if (editingPlannedExpenseId === itemId) resetPlannedExpenseForm();
+  };
+
+  const recordPlannedExpensePayment = async (item: any) => {
+    if (recordingPlannedExpenseId === item.id) return;
+    if (!plannedExpenseAccountId) {
+      alert('Please select the account used for this payment.');
+      return;
+    }
+    const amount = Number(item.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      alert('Please enter a valid planned expense amount.');
+      return;
+    }
+
+    setRecordingPlannedExpenseId(item.id);
+    try {
+      const transactionDate = getTodayIso();
+      const marker = `PLANNED_EXPENSE:${item.id}`;
+      const result = await createTransaction({
+        name: item.name,
+        date: combineDateWithCurrentTime(transactionDate),
+        amount: Math.abs(amount),
+        payment_method_id: plannedExpenseAccountId,
+        transaction_type: 'payment',
+        notes: marker
+      } as any);
+
+      if (result.error || !result.data?.id) {
+        console.error('[Budget] Could not record planned expense:', result.error);
+        alert('The payment could not be recorded. Please try again.');
+        return;
+      }
+
+      setSetupData(prev => ({
+        ...prev,
+        _plannedExpenses: (prev._plannedExpenses || []).map((entry: any) =>
+          entry.id === item.id ? { ...entry, recordedTransactionId: result.data.id, recordedAt: new Date().toISOString() } : entry
+        )
+      }));
+      if (onTransactionCreated) onTransactionCreated();
+      await reloadTransactions();
+    } finally {
+      setRecordingPlannedExpenseId(null);
+    }
   };
 
   const handleSaveSetup = async () => {
@@ -3350,7 +3507,7 @@ const getFrozenCycleAmount = (account: Account): number => {
         return s;
       }, 0);
 
-      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal;
+      _periodTotals[period] = itemsTotal + instTotal + creditTotal + periodStashTotal + getOutstandingPlannedExpenseTotal(period);
     });
 
     const total = Object.values(_periodTotals).reduce((sum, val) => sum + (val as number), 0);
@@ -3628,32 +3785,23 @@ const getFrozenCycleAmount = (account: Account): number => {
     };
 
     try {
-      // 1. Send the data to Supabase
-      await createTransaction(transaction as any);
-      
-        } catch (err) {
-      // We will silently catch any false-alarm errors here since we know the DB saves it successfully!
-      console.warn("Caught a post-save warning, continuing safely...", err);
-    } finally {
-      // 2. ALWAYS close the modal, reset the form, and refresh the data (even if a false alarm fired)
-      setShowSalaryModal(false);
-      
-      // Keep the current date, but clear the amount
-      setSalaryFormData(prev => ({ 
-        ...prev, 
-        name: 'Salary', 
-        amount: '' 
-      }));
-
-      await new Promise(resolve => setTimeout(resolve, 500));
-      
-      // 🟢 THE FIX: Call your actual local refresh function
-      await reloadTransactions();
-      
-      // Notify parent components if they need to update
-      if (onTransactionCreated) {
-        onTransactionCreated();
+      // Check the service result: Supabase errors may be returned without throwing.
+      const { data, error } = await createTransaction(transaction as any);
+      if (error) {
+        console.error('[Budget] Failed to save income record:', error);
+        alert('Unable to save this income record. Please try again.');
+        return;
       }
+
+      // Refresh only after the database confirms the save.
+      await reloadTransactions();
+      if (onTransactionCreated) onTransactionCreated();
+
+      setShowSalaryModal(false);
+      setSalaryFormData(prev => ({ ...prev, name: 'Salary', amount: '' }));
+    } catch (err) {
+      console.error('[Budget] Error saving income record:', err);
+      alert('Unable to save this income record. Please try again.');
     }
   }
 
@@ -4151,32 +4299,47 @@ const getFrozenCycleAmount = (account: Account): number => {
             const amount = parseFloat(val) || 0;
             if (amount <= 0 && catName !== 'Fixed') return;
     
-            const isBillerItem = item.isBiller || billers.some(b => b.id === item.id);
-            const linkedBiller = isBillerItem ? billers.find(b => b.id === item.id) : null;
-            const rawDue = linkedBiller?.dueDate || item.dueDay || '1';
+               const isBillerItem = item.isBiller || billers.some(b => b.id === item.id);
+                const isRolloverItem = item.isRollover === true; // 🟢 NEW: Catch rollovers!
+                const linkedBiller = isBillerItem ? billers.find(b => b.id === item.id) : null;
+                const rawDue = linkedBiller?.dueDate || item.dueDay || '1';
+                // 🟢 FRONTING MATH FOR BILLERS
+                let frontedInfo = getFrontedData(item.name);
+                const schedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
+                let isPaid = false;
+                let periodAmountPaid = 0;
+                // 🟢 ROLLOVER SETTLEMENT: Strictly match the Statement UUID in transaction notes
+if (item.isRollover) {
+  const rolloverAccountId = item.accountId;
+  const statementId = item.statementId; // 🟢 The UUID from the DB push
+
+  isPaid = transactions.some(tx => {
+    if (tx.payment_method_id !== rolloverAccountId) return false;
+    if (tx.transaction_type !== 'credit_payment') return false;
     
-                        // 🟢 FRONTING MATH FOR BILLERS
-            let frontedInfo = getFrontedData(item.name);
-            const schedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
-            let isPaid = false;
-            let periodAmountPaid = 0;
-            
-            // 🟢 BUG FIX: Prevent aggressive fuzzy-matching from auto-settling rollovers
-            if (item.isRollover) {
-              isPaid = false;
-            } else if (schedule) {
-              isPaid = checkIfPaidBySchedule('biller', item.id);
-              periodAmountPaid = schedule.amount_paid || 0;
-            } else {
-              isPaid = checkIfPaidByTransaction(item.name, amount, selectedMonth, selectedYear, selectedTiming);
-            }
+    const notes = (tx.notes || '').toLowerCase();
+    
+    // 🟢 Match by the exact Statement UUID, regardless of transaction date!
+    if (statementId && notes.includes(`statementid: ${statementId.toLowerCase()}`)) {
+      return true;
+    }
+    return false;
+  });
+
+
+} else if (schedule) {
+  isPaid = checkIfPaidBySchedule('biller', item.id);
+  periodAmountPaid = schedule.amount_paid || 0;
+} else {
+  isPaid = checkIfPaidByTransaction(item.name, amount, selectedMonth, selectedYear, selectedTiming);
+}
             
             if (frontedInfo) isPaid = false; // Force it to stay active!
 
     
             timeline.push({
-              id: item.id, name: item.name, amount, type: isBillerItem ? 'bill' : 'expense',
-              dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
+  id: item.id, name: item.name, amount, type: (isBillerItem || isRolloverItem) ? 'bill' : 'expense',
+  dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
               isPaid, isIncluded: item.included, categoryName: catName, rawItem: item, frontedInfo, // 🟢 Inject fronted state
               periodAmountPaid
             });
@@ -4323,23 +4486,49 @@ const getFrozenCycleAmount = (account: Account): number => {
         });
 
                     // 🟢 NEW: Scoop up injected 'Fixed' Rollovers so they appear on the timeline!
-            const fixedItems = processedBudgetMap[activePeriodIndex]?.['Fixed'] || [];
-            fixedItems.forEach((item: any) => {
-              if (item && item.isRollover && item.accountId === acc.id) {
-                subItems.push({ 
-                  id: item.id, 
-                  name: item.name, 
-                  amount: parseFloat(item.amountsByPeriod?.[activePeriodIndex] || item.amount) || 0, 
-                  type: 'expense',
-                  dueDate: 0,
-                  displayDueDate: '',
-                  isPaid: false, // 🟢 Forces it to stay in Upcoming!
-                  isIncluded: true,
-                  rawItem: item,
-                  frontedInfo: null
-                });
-              }
-            });
+const fixedItems = processedBudgetMap[activePeriodIndex]?.['Fixed'] || [];
+fixedItems.forEach((item: any) => {
+  if (item && item.isRollover && item.accountId === acc.id) {
+    const rolloverAmount = parseFloat(item.amountsByPeriod?.[activePeriodIndex] || item.amount) || 0;
+    
+    // 🟢 CHECK IF PAID: Look for a credit_payment on this account this month
+const rolloverIsPaid = transactions.some(tx => {
+  if (tx.payment_method_id !== acc.id) return false;
+  if (tx.transaction_type !== 'credit_payment') return false;
+  const txDate = new Date(tx.date);
+  if (txDate.getMonth() !== MONTHS.indexOf(selectedMonth) || txDate.getFullYear() !== selectedYear) return false;
+  // Match by amount (allow small tolerance)
+  return Math.abs(tx.amount) >= (rolloverAmount - TRANSACTION_AMOUNT_TOLERANCE);
+});
+
+// 🟢 DEBUG: Log what we found
+console.log('[Rollover Check]', {
+  accId: acc.id,
+  accBank: acc.bank,
+  rolloverAmount,
+  rolloverIsPaid,
+  matchingTxs: transactions.filter(tx => 
+    tx.payment_method_id === acc.id && 
+    tx.transaction_type === 'credit_payment' &&
+    new Date(tx.date).getMonth() === MONTHS.indexOf(selectedMonth) &&
+    new Date(tx.date).getFullYear() === selectedYear
+  ).map(tx => ({ name: tx.name, amount: tx.amount, date: tx.date }))
+});
+    
+    subItems.push({
+      id: item.id,
+      name: item.name,
+      amount: rolloverAmount,
+      type: 'expense',
+      dueDate: 0,
+      displayDueDate: '',
+      isPaid: rolloverIsPaid, // 🟢 Now dynamically checks for payment!
+      isIncluded: true,
+      rawItem: item,
+      frontedInfo: null
+    });
+  }
+});
 
 
                 // Budee Reimbursables on this statement
@@ -4464,53 +4653,62 @@ const getFrozenCycleAmount = (account: Account): number => {
     });
 
 
-    orphanedInst.forEach(inst => {
-      const rawDue = getInstallmentDueDay(inst); // 🟢 Uses the new visual math!
-      const isBudee = !!(inst.funding_friend_id || inst.debtor_friend_id || (inst as any).friend_user_id);
-      
-            // 🟢 FRONTING MATH
-            let frontedInfo = getFrontedData(inst.name);
-            const schedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
-            const isSchedulePaid = schedule ? schedule.status === 'paid' : false;
-            
-            let isPaid = false;
-            let periodAmountPaid = 0; // 🟢 NEW TRACKER
-      
-            if (schedule) {
-              isPaid = isSchedulePaid;
-              periodAmountPaid = schedule.amount_paid || 0; // 🟢 Extract amount paid!
-            } else {
-              isPaid = checkIfPaidByTransaction(inst.name, inst.monthlyAmount, selectedMonth, selectedYear, selectedTiming);
-            }
-            if (frontedInfo) isPaid = false; // Forces it to stay in Upcoming
-      
-            timeline.push({
-              id: inst.id, name: isBudee ? `${inst.name} (Budee)` : inst.name, amount: inst.monthlyAmount, type: 'installment',
-              dueDate: getSafeDay(rawDue), displayDueDate: getDisplayDate(rawDue),
-              isPaid, isIncluded: !excludedInstallmentIds.has(inst.id), rawItem: inst, frontedInfo,
-              periodAmountPaid // 🟢 Push it to the card
-            });
-      
-    });
+   orphanedInst.forEach(inst => {
+  const rawDue = getInstallmentDueDay(inst);
+  const isBudee = !!(inst.funding_friend_id || inst.debtor_friend_id || (inst as any).friend_user_id);
+  let frontedInfo = getFrontedData(inst.name);
+  const schedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
+  const isSchedulePaid = schedule ? schedule.status === 'paid' : false;
+  let isPaid = false;
+  let periodAmountPaid = 0;
+  if (schedule) {
+    isPaid = isSchedulePaid;
+    periodAmountPaid = schedule.amount_paid || 0;
+  } else {
+    isPaid = checkIfPaidByTransaction(inst.name, inst.monthlyAmount, selectedMonth, selectedYear, selectedTiming);
+  }
+  if (frontedInfo) isPaid = false;
+  
+  // 🟢 FIX: Use the correct variables from THIS loop's scope (inst), not the outer loop's (item)
+  timeline.push({
+    id: inst.id,
+    name: isBudee ? `${inst.name} (Budee)` : inst.name,
+    amount: inst.monthlyAmount,
+    type: 'installment',
+    dueDate: getSafeDay(rawDue),
+    displayDueDate: getDisplayDate(rawDue),
+    isPaid,
+    isIncluded: !excludedInstallmentIds.has(inst.id),
+    rawItem: inst,
+    frontedInfo,
+    periodAmountPaid
+  });
+});
 
     return timeline.sort((a, b) => a.dueDate - b.dueDate);
     }, [processedBudgetMap, activePeriodIndex, billers, budgetInstallments, selectedMonth, selectedYear, selectedTiming, getPaymentSchedule, checkIfPaidBySchedule, checkIfPaidByTransaction, excludedInstallmentIds, creditBudgetAccounts, excludedCreditIds, creditOverrides, creditStatements]); // 🟢 ADDED creditStatements
 
 
-  
 
 
 
-  // 2. TIMELINE SPLITTERS (Must be declared AFTER sortedTimelineItems)
-  const upcomingItems = React.useMemo(() => {
-    // 🟢 Now hides cards if they hit the target!
-    return sortedTimelineItems.filter(item => !item.isPaid && !item.isTargetMet && item.type !== 'expense');
-  }, [sortedTimelineItems]);
+  // Add this debug log
+console.log('[DEBUG] sortedTimelineItems:', sortedTimelineItems.map(item => ({
+  id: item.id,
+  name: item.name,
+  type: item.type,
+  isPaid: item.isPaid,
+  isRollover: item.rawItem?.isRollover,
+  categoryName: item.categoryName
+})));
 
-  const settledItems = React.useMemo(() => {
-    // 🟢 Now catches cards that hit the target!
-    return sortedTimelineItems.filter(item => item.isPaid || item.isTargetMet || item.type === 'expense');
-  }, [sortedTimelineItems]);
+// Upcoming Commitments shows only items that still need attention.
+// Once a commitment is paid or its target is met, hide its card from this tray.
+const timelineCommitments = React.useMemo(() => sortedTimelineItems.filter(item => {
+  if (item.type === 'expense' && !item.rawItem?.isRollover) return false;
+  if (item.isPaid || item.isTargetMet) return false;
+  return true;
+}), [sortedTimelineItems]);
 
 
   
@@ -4667,7 +4865,8 @@ const getFrozenCycleAmount = (account: Account): number => {
       archiveSubmitting={archiveSubmitting}
       // 🟢 ALSO PASS THE ARRAYS DOWN AS DIRECT PROPS:
       transactions={transactions} 
-      accounts={accounts}         
+      accounts={accounts}
+      userId={currentUserId}
     />
   </div>
 
@@ -4702,7 +4901,8 @@ const getFrozenCycleAmount = (account: Account): number => {
       archiveSubmitting={archiveSubmitting}
       // 🟢 ALSO PASS THE ARRAYS DOWN AS DIRECT PROPS:
       transactions={transactions} 
-      accounts={accounts}         
+      accounts={accounts}
+      userId={currentUserId}
     />
 
       </div>
@@ -4929,38 +5129,37 @@ const periodStashTotal = wallets.filter(w => !excludedWalletIds.has(`${w.id}-${a
 const grandTotal = categorySummary
   .filter(cat => cat.category !== 'Budee In') // 🟢 Omit inflows from expense total
   .reduce((sum, cat) => sum + cat.total, 0) + periodStashTotal;
-
-const totalSpend = grandTotal;
+const plannedExpenseTotal = getOutstandingPlannedExpenseTotal(activePeriodIndex);
 
       
   
   
   const currentMonthIndex = MONTHS.indexOf(selectedMonth);
-  const allIncomeTxs = (transactions || []).filter(tx => {
-    // 🟢 1. STRICT DB TYPE CHECK
-    if (tx.transaction_type !== 'income') return false; 
-    
-    const txDate = new Date(tx.date);
-    if (txDate.getMonth() !== currentMonthIndex || txDate.getFullYear() !== selectedYear) return false;
+  const activeScheduledPeriod = currentPeriods[activePeriodIndex - 1];
+  const activeScheduledStart = new Date(
+    activeScheduledPeriod?.startDate || new Date(selectedYear, currentMonthIndex, 1)
+  );
+  activeScheduledStart.setHours(0, 0, 0, 0);
+  const activeScheduledEnd = new Date(
+    activeScheduledPeriod?.endDate || new Date(selectedYear, currentMonthIndex + 1, 0)
+  );
+  activeScheduledEnd.setHours(23, 59, 59, 999);
 
-    // 🟢 2. ISOLATE BY TAB: Push this income into the correct tab based on its explicit notes or date
-    const periodNames = ['First', 'Second', 'Third', 'Fourth', 'Fifth'];
-    const pIndex = Number(activePeriodIndex) - 1;
-    const pName = periodNames[pIndex] ? `${periodNames[pIndex]} Paycheck` : `Paycheck ${activePeriodIndex}`;
-    const targetLabel = `Income - ${selectedMonth} (${pName})`;
-    const legacyLabel = Number(activePeriodIndex) === 1 ? '1/2' : '2/2'; 
-
-    if (tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record')) {
-      return tx.notes === targetLabel || tx.notes.includes(`- ${legacyLabel}`);
-    } else {
-      return getPeriodIndexForDate(txDate.getDate()) === Number(activePeriodIndex);
-    }
-  });
+  const userTransactionsForSummary = getUserTransactions(transactions || [], currentUserId);
+  const allIncomeTxs = findPaycheckIncomeForTab(
+    userTransactionsForSummary,
+    selectedMonth,
+    selectedYear,
+    Number(activePeriodIndex),
+    activeScheduledStart,
+    activeScheduledEnd,
+    currentUserId
+  );
 
 
     // 🟢 NEW ENGINE: Independent Other Income (Side hustles, refunds, etc.)
         // 🟢 Independent Other Income (Side hustles, refunds, etc.)
-        const otherIncomeTxs = (transactions || []).filter(tx => {
+        const otherIncomeTxs = userTransactionsForSummary.filter(tx => {
           // 1. MUST be the new dedicated 'income' type!
           if (tx.transaction_type !== 'income') return false;
       
@@ -4969,10 +5168,7 @@ const totalSpend = grandTotal;
           if (txDate.getMonth() !== currentMonthIndex || txDate.getFullYear() !== selectedYear) return false;
       
           // 3. EXPLICITLY EXCLUDE PRIMARY PAYCHECKS (so they don't get counted twice)
-          const isTaggedIncome = tx.notes?.startsWith('Income -') || tx.notes?.startsWith('Income Record');
-          const nameLower = (tx.name || '').trim().toLowerCase(); 
-          
-          const isPrimaryIncome = isTaggedIncome || nameLower === 'salary' || nameLower === 'income';
+          const isPrimaryIncome = isPrimaryPaycheckIncome(tx);
           
           if (isPrimaryIncome) return false;
       
@@ -5007,10 +5203,13 @@ const totalSpend = grandTotal;
 
   // 🟢 SMART REMAINING OVERRIDE (Planning Mode vs Tracking Mode)
   const hasActualIncome = allIncomeTxs.length > 0 || !!actualSalaryByPeriod[activePeriodIndex];
+  // Planned expenses affect projected totals only; live tracking remains transaction-based.
+  const budgetSummaryTotal = grandTotal + (hasActualIncome ? 0 : plannedExpenseTotal);
+  const totalSpend = budgetSummaryTotal;
   const remaining = hasActualIncome ? (netIncome - actualDebitSpend) : (netIncome - totalSpend);
 
   // 🟢 PROGRESS BAR MATH
-  const periodTxs = (transactions || []).filter(tx => {
+  const periodTxs = userTransactionsForSummary.filter(tx => {
     const txDate = new Date(tx.date);
     return txDate.getMonth() === MONTHS.indexOf(selectedMonth) && txDate.getFullYear() === selectedYear;
   });
@@ -5040,10 +5239,10 @@ const totalSpend = grandTotal;
 
       // ⚡ UNIVERSAL PAY ROUTER
   const handleTimelinePay = (item: TimelineNode) => {
-        // 1. STANDARD BILLERS
-        if (item.type === 'bill') {
-          // 🟢 Intercept fronted bills to launch the Reimbursement flow
-          if (item.frontedInfo) {
+          // 1. STANDARD BILLERS
+    if (item.type === 'bill') {
+      // 🟢 Intercept fronted bills to launch the Reimbursement flow
+      if (item.frontedInfo) {
             setShowBudeeCarousel({
                installment: item.rawItem,
                scheduleId: getPaymentSchedule('biller', item.id, selectedMonth, selectedYear)?.id || '',
@@ -5051,11 +5250,38 @@ const totalSpend = grandTotal;
                direction: 'reimburse', collectionAccountId: item.frontedInfo.accountId,
                frontedTxId: item.frontedInfo.txId
             });
-            return; 
-          }
-    
-          const linkedBiller = billers.find(b => b.id === item.id);
-          const paymentSchedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
+             return;
+      }
+
+      // 🟢 NEW: Intercept "Push to Budget" rollovers → route to the Credit Pay flow.
+      // These are synthetic items (no biller record, no payment schedule), so the
+      // standard biller branch below can never match them.
+      if (item.rawItem?.isRollover) {
+        const creditAcc = accounts.find(a => a.id === item.rawItem.accountId);
+        if (!creditAcc) {
+          alert('This rollover is not linked to a credit account.');
+          return;
+        }
+        setShowCreditPayModal({
+          accountId: creditAcc.id,
+          bank: creditAcc.bank,
+          totalCount: 1,
+          items: [{
+            id: item.id,
+            name: item.name,
+            amount: item.amount,
+            type: 'base',
+            isBudee: false,
+            itemIndex: 1,
+            // 🟢 Carry the statement ID from your Push to Budget payload
+            scheduleId: item.rawItem.statementId || null
+          }]
+        });
+        return;
+      }
+
+      const linkedBiller = billers.find(b => b.id === item.id);
+      const paymentSchedule = getPaymentSchedule('biller', item.id, selectedMonth, selectedYear);
           // ... keep the rest of this block exactly as it is
     
       if (linkedBiller && paymentSchedule) {
@@ -5078,39 +5304,58 @@ const totalSpend = grandTotal;
         });
       }
     } 
-    // 2. FLEXI EXPENSES
+       // 2. FLEXI EXPENSES
     else if (item.type === 'expense') {
       setTransactionFormData({
         id: '', name: item.name, date: getTodayIso(), amount: String(item.amount), accountId: accounts[0]?.id || '', paymentScheduleId: '', transactionType: 'cash_out'
       });
       setShowTransactionModal(true);
     } 
+    // 3. CREDIT CARDS (Carousel)
     else if (item.type === 'credit') {
       const acc = item.rawItem as any;
       const carouselItems: any[] = [];
       let counter = 1;
 
+      // 🟢 DEBUG: Check if the DB actually returned the statement for this account
+      console.log('[Credit Carousel] Building for:', acc.bank, '| Acc ID:', acc.id);
+      console.log('[Credit Carousel] Loaded Statements:', creditStatements);
+
       // 1. Add unpaid Personal Share items
       if (item.subItems) {
         item.subItems.forEach(sub => {
-          if (sub.amount > 0 && !sub.isPaid) { 
-            carouselItems.push({ 
-              id: sub.id, 
-              name: sub.name, 
-              amount: sub.amount, 
-              type: sub.id.includes('-base') ? 'base' : 'installment', 
+          if (sub.amount > 0 && !sub.isPaid) {
+            const isBase = sub.id.includes('-base');
+            
+            // 🟢 LOOKUP LOGIC: Grab Statement ID for base, Schedule ID for installments
+            let targetId: string | null = null;
+            if (isBase) {
+              const statement = creditStatements.find(s => s.account_id === acc.id);
+              targetId = statement?.id || null;
+              if (!targetId) console.warn(`[Credit Carousel] No statement found in DB for account: ${acc.id}`);
+            } else {
+              const schedule = getPaymentSchedule('installment', sub.id, selectedMonth, selectedYear);
+              targetId = schedule?.id || null;
+            }
+
+            carouselItems.push({
+              id: sub.id,
+              name: sub.name,
+              amount: sub.amount,
+              type: isBase ? 'base' : 'installment',
               frontedInfo: sub.frontedInfo,
               isBudee: false,
-              itemIndex: counter++
+              itemIndex: counter++,
+              scheduleId: targetId // 🟢 INJECT THE ID HERE
             });
           }
         });
       }
-
       // 2. Add unpaid Budee items
       const reimbursableList = acc?.reimbursableItems || [];
       reimbursableList.forEach((budeeItem: any) => {
         if (budeeItem.amount > 0 && !budeeItem.isPaid) {
+          const budeeScheduleId = getPaymentSchedule('installment', budeeItem.id, selectedMonth, selectedYear)?.id || null;
           carouselItems.push({
             id: budeeItem.id,
             name: budeeItem.name,
@@ -5119,39 +5364,37 @@ const totalSpend = grandTotal;
             frontedInfo: budeeItem.frontedInfo,
             isBudee: true,
             debtorName: budeeItem.debtorName || budeeItem.friendName || 'Budee',
-            itemIndex: counter++
+            itemIndex: counter++,
+            scheduleId: budeeScheduleId
           });
         }
       });
 
-      setShowCreditPayModal({ 
-        accountId: acc.id, 
-        bank: acc.bank, 
+      // 🟢 THIS WAS MISSING — opens the carousel modal
+      setShowCreditPayModal({
+        accountId: acc.id,
+        bank: acc.bank,
         totalCount: carouselItems.length,
-        items: carouselItems 
+        items: carouselItems
       });
-    }
-
-  
-
-    
+    } // 🟢 THIS CLOSING BRACE WAS MISSING — ends the credit block
     // 4. INSTALLMENTS & BUDEE
     else if (item.type === 'installment') {
       
-            // 🟢 If they clicked "Reimburse", hijack the click and open the Reimbursement Carousel!
-            if (item.frontedInfo) {
-              setShowBudeeCarousel({
-                 installment: item.rawItem,
-                 scheduleId: getPaymentSchedule('installment', item.id, selectedMonth, selectedYear)?.id || '',
-                 budeeName: 'Your Savings',
-                 budeeId: 'self',
-                 amount: Number(item.amount) || 0,
-                 direction: 'reimburse',
-                 collectionAccountId: item.frontedInfo.accountId,
-                 frontedTxId: item.frontedInfo.txId // 🟢 Pass the ID to the modal!
-              });
-              return; 
-           }
+      // 🟢 If they clicked "Reimburse", hijack the click and open the Reimbursement Carousel!
+      if (item.frontedInfo) {
+        setShowBudeeCarousel({
+           installment: item.rawItem,
+           scheduleId: getPaymentSchedule('installment', item.id, selectedMonth, selectedYear)?.id || '',
+           budeeName: 'Your Savings',
+           budeeId: 'self',
+           amount: Number(item.amount) || 0,
+           direction: 'reimburse',
+           collectionAccountId: item.frontedInfo.accountId,
+           frontedTxId: item.frontedInfo.txId
+        });
+        return; 
+      }
 
       const inst = item.rawItem as Installment;
       const instSchedule = getPaymentSchedule('installment', inst.id, selectedMonth, selectedYear);
@@ -5165,23 +5408,20 @@ const totalSpend = grandTotal;
         const totalCollected = collectedTxs.reduce((sum, tx) => sum + Math.abs(tx.amount), 0);
         const unappliedAmount = Math.max(0, totalCollected - (instSchedule?.amount_paid || 0));
         
-        // 🟢 THIS IS THE CRITICAL LINE THAT TELLS THE MODAL WHAT TO SHOW
         const direction = inst.funding_friend_id ? 'user_owes_budee' : 'budee_owes_user';
-        
         const hasUnappliedCollection = direction === 'budee_owes_user' && unappliedAmount > 0 && !checkIfPaidBySchedule('installment', inst.id);
 
         setShowBudeeCarousel({
           installment: inst, scheduleId: instSchedule?.id || '',
           budeeName: personProfile?.name || 'Budee User', budeeId: budeeId,
           amount: isPartial && instSchedule ? Math.max(0, instSchedule.expected_amount - instSchedule.amount_paid) : inst.monthlyAmount,
-          direction, // 🟢 PASSES THE DIRECTION TO THE STATE
+          direction,
           hasUnappliedCollection,
           totalCollected: hasUnappliedCollection ? unappliedAmount : totalCollected,
           collectionAccountId: collectedTxs.length > 0 ? collectedTxs[0].payment_method_id : undefined
         });
       } else {
         const isPartial = instSchedule && checkIfPartialBySchedule('installment', inst.id);
-        // 🟢 FIX: Use the actual schedule month for the receipt name!
         const labelMonth = instSchedule ? instSchedule.month : selectedMonth;
         
         setTransactionFormData({ 
@@ -5190,7 +5430,6 @@ const totalSpend = grandTotal;
           accountId: inst.accountId || accounts[0]?.id || '', paymentScheduleId: instSchedule?.id || '', transactionType: 'payment' 
         });
         setShowTransactionModal(true);
-
       }
     }
   };
@@ -5249,101 +5488,212 @@ const totalSpend = grandTotal;
   
 
 
+
+  // Month/year choices for the Budget Plan heading. Include saved budget years
+  // plus a small forward/backward range so year transitions (e.g. Dec -> Jan)
+  // are always available without creating a budget automatically.
+  // This is intentionally a plain calculation, not a React hook.
+  // Budget can return early for the Summary/Sandbox views, so adding a hook
+  // here would change the hook order when switching between views.
+  const budgetMonthOptions = (() => {
+    const years = new Set<number>([
+      selectedYear - 2,
+      selectedYear - 1,
+      selectedYear,
+      selectedYear + 1,
+      selectedYear + 2,
+      new Date().getFullYear()
+    ]);
+    (savedSetups || []).forEach((setup: SavedBudgetSetup) => {
+      const year = parseInt(setup.data?._year || String(new Date().getFullYear()), 10);
+      if (Number.isFinite(year)) years.add(year);
+    });
+    return Array.from(years)
+      .sort((a, b) => b - a)
+      .flatMap(year => [...MONTHS].reverse().map(month => ({
+        month,
+        year,
+        value: `${year}-${String(MONTHS.indexOf(month) + 1).padStart(2, '0')}`,
+        label: `${month} ${year}`
+      })));
+  })();
+
+  const selectedMonthValue = `${selectedYear}-${String(MONTHS.indexOf(selectedMonth) + 1).padStart(2, '0')}`;
+  const handleBudgetMonthChange = (value: string) => {
+    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
+    const [yearPart, monthPart] = value.split('-');
+    const nextYear = parseInt(yearPart, 10);
+    const nextMonthIndex = parseInt(monthPart, 10) - 1;
+    if (!Number.isFinite(nextYear) || nextMonthIndex < 0 || nextMonthIndex > 11) return;
+    setSelectedYear(nextYear);
+    setSelectedMonth(MONTHS[nextMonthIndex]);
+    setActivePeriodIndex(1);
+    setSelectedTiming('1/2');
+  };
+
   return (
     <div className={`space-y-8 animate-in slide-in-from-right-4 duration-500 pb-20 w-full ${isMobile ? 'p-2' : 'p-4 md:p-8'} relative`}>
                   <div className="flex flex-col space-y-4 md:space-y-6">
         {isMobile ? (
-                                        // 📱 COMPACT MOBILE HEADER
-          <div className="flex items-center w-full mb-0 mt-1 relative z-[70] min-h-[3rem]">
-            
-          <div className="relative flex items-center h-full">
-            <select 
-              value={selectedMonth} 
-              onChange={(e) => {
-                if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
-                setSelectedMonth(e.target.value);
-              }} 
-              disabled={isReadOnly} 
-              className={`bg-transparent border-none font-black tracking-tight text-3xl outline-none appearance-none pr-8 py-1 pl-1 drop-shadow-sm ${getAccentClasses('text')}`}
-            >
-              {MONTHS.map(m => <option key={m} value={m}>{m}</option>)}
-            </select>
-            <ChevronDown className={`absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 pointer-events-none drop-shadow-sm ${getAccentClasses('text')}`} strokeWidth={3} />
-          </div>
+          // Compact heading shared with the desktop month selector.
+          <div className="flex items-start justify-between w-full mb-0 mt-1 relative z-[70] min-h-[3.5rem]">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
 
-          {/* 🟢 PORTAL TO EXACT SCREEN CORNER + STRIP INTERNAL MOBILE CSS */}
-          {isMobile && !isReadOnly && createPortal(
-            <div className="fixed top-4 right-4 z-[9999] pointer-events-auto flex items-center justify-center [&>*]:!static [&>*]:!transform-none [&>*]:!m-0">
-               <SyncIndicator status={saveStatus} />
-            </div>,
-            document.body
-          )}
-        </div>
-
-        
-        ) : (
-
-          // 💻 DESKTOP HEADER (Original Layout)
-          <>
-            <PageHeader 
-              title="Budget Plan"
-              subtitle={isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
-              icon={
-                <div className={`w-14 h-14 rounded-2xl flex items-center justify-center text-white border-[3px] border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] -rotate-3 transition-all hover:rotate-0 hover:scale-110 z-10 relative ${getAccentClasses('bg')}`}>
-                  <ChartPie className="w-7 h-7" />
-                </div>
-              }
-              actions={
-                <div className="flex items-center gap-3 flex-wrap justify-end">
-                  {!isReadOnly && <SyncIndicator status={saveStatus} />}
-                  {currentSetup && isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleReopenSetup(currentSetup)} actionLabel="Reopen Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><RotateCcw className="w-4 h-4" /><span className="hidden sm:inline">Reopen</span></button></PinProtectedAction>)}
-                  {currentSetup && !isReadOnly && (<PinProtectedAction featureId="budget_modifications" onVerified={() => handleArchiveSetup(currentSetup)} actionLabel="Close Budget"><button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-amber-50 text-amber-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50"><Archive className="w-4 h-4" /><span className="hidden sm:inline">Close</span></button></PinProtectedAction>)}
-                  {!isReadOnly && (
-                    <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
-                      <button onClick={(e) => e.preventDefault()} className={`flex items-center gap-2 text-white px-5 py-3 rounded-xl font-bold transition-all border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] text-sm ${getAccentClasses('bg')}`}>
-                        <Save className="w-4 h-4" />
-                        <span className="hidden sm:inline">Save</span>
-                      </button>
-                    </PinProtectedAction>
-                  )}
-                </div>
-              }
-            />
-
-            <div className="flex items-center justify-between w-full md:justify-center mb-6 md:relative">
-              <div className="flex-none md:absolute md:left-0 md:top-1/2 md:-translate-y-1/2">
-                <button 
-                  onClick={async () => {
-                    if (!isReadOnly) {
-                      await autoSave();
-                    }
-                    setView('summary');
-                  }} 
-                  className="flex items-center justify-center w-10 h-10 rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[0.5px] hover:translate-y-[0.5px] transition-all shrink-0"
+              <div className="min-w-0 flex-1">
+              <div className="group relative inline-flex items-center gap-1 max-w-full">
+                <span className={`text-3xl font-black tracking-tight drop-shadow-sm ${getAccentClasses('text')}`}>
+                  {selectedMonth} {selectedYear}
+                </span>
+                <ChevronDown className="w-5 h-5 shrink-0 text-gray-500 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" />
+                <select
+                  aria-label="Select budget month and year"
+                  value={selectedMonthValue}
+                  onChange={(e) => handleBudgetMonthChange(e.target.value)}
+                  disabled={isReadOnly}
+                  className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
                 >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-              </div>
-      
-              <div className="flex-grow flex justify-center items-center space-x-2 md:flex-grow-0">
-                <select 
-                  value={selectedMonth} 
-                  onChange={(e) => {
-                    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
-                    setSelectedMonth(e.target.value);
-                  }} 
-                  disabled={isReadOnly} 
-                  className={`bg-white dark:bg-gray-900 border-2 border-black rounded-xl md:rounded-[1.5rem] h-10 md:h-auto px-3 md:px-8 md:py-4 font-black text-xs md:text-base shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-center appearance-none ${getAccentClasses('text')}`}
-                >
-                  {MONTHS.map(m => <option key={m} value={m}>{m}</option>)}
+                  {budgetMonthOptions.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
                 </select>
-
-                {legacyMode && (
-                  <span className="hidden md:block text-[10px] font-black text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 border-2 border-black px-4 py-2 rounded-full uppercase tracking-widest">Legacy Budget</span>
-                )}
+              </div>
+              <div className="mt-1 text-sm font-bold italic text-gray-500 dark:text-gray-400">
+                {isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
+              </div>
+              <div className={`mt-2 h-[6px] w-[120px] rounded-sm ${getAccentClasses('bg')}`} />
+              {legacyMode && (
+                <span className="mt-2 inline-block text-[10px] font-black text-gray-400 bg-gray-100 dark:bg-gray-800 border-2 border-black px-3 py-1 rounded-full uppercase tracking-widest">Legacy Budget</span>
+              )}
               </div>
             </div>
-          </>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!isReadOnly) await autoSave();
+                  setView('summary');
+                }}
+                aria-label="Back to budget overview"
+                title="Back to budget overview"
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              {!isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
+                  <button type="button" onClick={(e) => e.preventDefault()} aria-label="Save budget" title="Save budget" className={`flex h-10 w-10 items-center justify-center rounded-xl text-white border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] ${getAccentClasses('bg')}`}>
+                    <Save className="w-5 h-5" />
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  setSaveStatus('saved');
+                  setTimeout(() => setSaveStatus('idle'), 2000);
+                }}
+                aria-label="Refresh budget data"
+                title="Refresh budget data"
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
+              >
+                <RotateCcw className="w-5 h-5" />
+              </button>
+            </div>
+
+            {!isReadOnly && createPortal(
+              <div className="fixed top-4 right-4 z-[9999] pointer-events-auto flex items-center justify-center [&>*]:!static [&>*]:!transform-none [&>*]:!m-0">
+                <SyncIndicator status={saveStatus} />
+              </div>,
+              document.body
+            )}
+          </div>
+        ) : (
+          // Desktop heading: month/year is the title and the selector itself.
+          <div className="flex items-start justify-between gap-4 w-full">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+
+              <div className="min-w-0 flex-1">
+              <div className="group relative inline-flex items-center gap-2 max-w-full">
+                <span className="text-4xl md:text-5xl font-black tracking-tight leading-none relative z-10 text-gray-900 dark:text-white">
+                {selectedMonth} {selectedYear}
+                </span>
+                <ChevronDown className="w-6 h-6 shrink-0 text-gray-500 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" />
+                <select
+                  aria-label="Select budget month and year"
+                  value={selectedMonthValue}
+                  onChange={(e) => handleBudgetMonthChange(e.target.value)}
+                  disabled={isReadOnly}
+                  className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                >
+                  {budgetMonthOptions.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="mt-1 text-base font-bold italic text-gray-500 dark:text-gray-400">
+                {isReadOnly ? 'Archived – Read Only' : 'Your Money-Pie for the month'}
+              </div>
+              <div className={`mt-3 h-[7px] w-[120px] rounded-sm ${getAccentClasses('bg')}`} />
+              {legacyMode && (
+                <span className="mt-3 inline-block text-[10px] font-black text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 border-2 border-black px-4 py-2 rounded-full uppercase tracking-widest">Legacy Budget</span>
+              )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap justify-end shrink-0">
+              {!isReadOnly && <SyncIndicator status={saveStatus} />}
+              {currentSetup && isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={() => handleReopenSetup(currentSetup)} actionLabel="Reopen Budget">
+                  <button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50">
+                    <RotateCcw className="w-4 h-4" /><span className="hidden sm:inline">Reopen</span>
+                  </button>
+                </PinProtectedAction>
+              )}
+              {currentSetup && !isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={() => handleArchiveSetup(currentSetup)} actionLabel="Close Budget">
+                  <button onClick={(e) => e.preventDefault()} disabled={archiveSubmitting} className="flex items-center gap-2 bg-amber-50 text-amber-700 px-5 py-3 rounded-xl font-bold text-sm border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all disabled:opacity-50">
+                    <Archive className="w-4 h-4" /><span className="hidden sm:inline">Close</span>
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!isReadOnly) await autoSave();
+                  setView('summary');
+                }}
+                aria-label="Back to budget overview"
+                title="Back to budget overview"
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              {!isReadOnly && (
+                <PinProtectedAction featureId="budget_modifications" onVerified={handleSaveSetup} actionLabel="Save Budget">
+                  <button type="button" onClick={(e) => e.preventDefault()} aria-label="Save budget" title="Save budget" className={`flex h-11 w-11 items-center justify-center rounded-xl text-white transition-all border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] ${getAccentClasses('bg')}`}>
+                    <Save className="w-5 h-5" />
+                  </button>
+                </PinProtectedAction>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  setSaveStatus('saved');
+                  setTimeout(() => setSaveStatus('idle'), 2000);
+                }}
+                aria-label="Refresh budget data"
+                title="Refresh budget data"
+                className="flex h-11 w-11 items-center justify-center rounded-xl bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
+              >
+                <RotateCcw className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
@@ -5471,6 +5821,26 @@ const totalSpend = grandTotal;
                         </td>
                       </tr>
                     )}
+                    {plannedExpenseTotal > 0 && (
+                      <tr
+                        onClick={() => {
+                          const plannedBreakdown = activePlannedExpenses
+                            .filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId)))
+                            .map(item => ({
+                              id: item.id,
+                              name: item.name,
+                              amount: Number(item.amount) || 0,
+                              type: 'Planned Expense'
+                            }));
+                          setExpandedBreakdownIds(new Set());
+                          setSummaryBreakdownModal({ category: 'Planned Expenses', total: plannedExpenseTotal, breakdown: plannedBreakdown });
+                        }}
+                        className="cursor-pointer hover:bg-indigo-50/50 dark:hover:bg-indigo-900/20 transition-colors group"
+                      >
+                        <td className="p-3 pl-6 font-bold text-gray-700 dark:text-gray-300 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 text-sm transition-colors">Planned Expenses</td>
+                        <td className="p-3 pr-6 text-right font-black text-gray-900 dark:text-gray-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 text-sm transition-colors">{formatCurrency(plannedExpenseTotal)}</td>
+                      </tr>
+                    )}
                   </tbody>
                   <tfoot>
                     <tr className="bg-indigo-50/30 dark:bg-indigo-900/20 border-t-2 border-black">
@@ -5479,7 +5849,7 @@ const totalSpend = grandTotal;
                       </td>
                       <td className="p-3 pr-6 text-right">
                         <span className="text-lg font-black text-indigo-600 dark:text-indigo-400 block leading-tight">
-                          {formatCurrency(grandTotal)}
+                          {formatCurrency(budgetSummaryTotal)}
                         </span>
                         {categorySummary.some(c => c.category === 'Budee In' && c.total > 0) && (
                           <span className="text-[10px] font-bold text-gray-400 dark:text-gray-500 block mt-0.5">
@@ -6011,12 +6381,14 @@ const totalSpend = grandTotal;
           )}
 
 
-      <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(260px,0.82fr)_minmax(0,1.18fr)] gap-6 items-stretch">
+        <div className="min-w-0 min-h-0 space-y-6">
                   {/* ========================================= */}
       {/* 🟢 STASH HORIZONTAL CAROUSEL              */}
       {/* ========================================= */}
       {wallets.length > 0 && (
-        <div className="w-full mt-8 mb-4 relative group">
+        <section className="rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+        <div className="w-full relative group">
           
           {/* COMPACT DASHBOARD HEADER */}
           <div className="flex items-center justify-between pl-2 border-l-4 border-indigo-500 mb-2">
@@ -6036,47 +6408,10 @@ const totalSpend = grandTotal;
             </div>
           </div>
 
-                    {/* 🟢 DESKTOP NAVIGATION BUTTONS */}
-                    <button 
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              const container = document.getElementById('stash-carousel');
-              if (container) {
-                // Guard: Prevent scrolling past 0 (left edge)
-                const target = Math.max(0, container.scrollLeft - 296);
-                container.scrollTo({ left: target, behavior: 'smooth' });
-              }
-            }}
-            className="hidden md:flex absolute left-[-16px] top-[60%] -translate-y-1/2 w-10 h-10 bg-white dark:bg-gray-800 border-2 border-black rounded-full items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-opacity z-30 text-gray-900 dark:text-gray-100 opacity-0 group-hover:opacity-100 hover:bg-gray-50 dark:hover:bg-gray-700"
-            aria-label="Scroll left"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-          </button>
-          
-          <button 
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              const container = document.getElementById('stash-carousel');
-              if (container) {
-                // Guard: Prevent scrolling past the container's max width
-                const maxScroll = container.scrollWidth - container.clientWidth;
-                const target = Math.min(maxScroll, container.scrollLeft + 296);
-                container.scrollTo({ left: target, behavior: 'smooth' });
-              }
-            }}
-            className="hidden md:flex absolute right-[-16px] top-[60%] -translate-y-1/2 w-10 h-10 bg-white dark:bg-gray-800 border-2 border-black rounded-full items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-opacity z-30 text-gray-900 dark:text-gray-100 opacity-0 group-hover:opacity-100 hover:bg-gray-50 dark:hover:bg-gray-700"
-            aria-label="Scroll right"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6"/></svg>
-          </button>
-
-
                     {/* 🟢 HORIZONTAL SWIPE CAROUSEL (Center-staged for mobile) */}
                     <div 
             id="stash-carousel"
-            className="flex overflow-x-auto snap-x snap-mandatory scrollbar-hide py-4 gap-4 px-[calc(50%-120px)] sm:px-2 -mx-2"
+            className="flex max-h-[440px] flex-col overflow-y-auto overflow-x-hidden scrollbar-hide py-3 px-2 gap-4"
           >
             {[...wallets].sort((a, b) => {
               const aIncluded = !excludedWalletIds.has(`${a.id}-${activePeriodIndex}`);
@@ -6132,13 +6467,13 @@ const totalSpend = grandTotal;
               const isTabFunded = tabFundedAmount >= (allocatedAmount - 0.01) && allocatedAmount > 0; 
 
               return (
-                <div key={wallet.id} className="snap-center shrink-0 w-[240px] sm:w-[280px] relative">
+                <div key={wallet.id} className="relative w-full shrink-0">
                   
                   {/* AMBER MENU BUTTON */}
                   {!isReadOnly && (
                     <button 
                       onClick={() => setFlippedStashId(isFlipped ? null : wallet.id)}
-                      className="absolute -top-[8px] -right-[8px] w-7 h-7 bg-amber-400 hover:bg-amber-500 text-black border-2 border-black rounded-full flex items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:shadow-none active:translate-x-[2px] active:translate-y-[2px] transition-all z-20"
+                      className="absolute top-2 right-2 w-7 h-7 bg-amber-400 hover:bg-amber-500 text-black border-2 border-black rounded-full flex items-center justify-center shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:shadow-none active:translate-x-[2px] active:translate-y-[2px] transition-all z-20"
                       title={isFlipped ? "Close options" : "Options"}
                     >
                       {isFlipped ? <X className="w-3.5 h-3.5 stroke-[3]" /> : <Menu className="w-3.5 h-3.5 stroke-[3]" />}
@@ -6147,7 +6482,7 @@ const totalSpend = grandTotal;
 
                   {/* CARD BODY */}
                   <div 
-                    className={`h-[110px] p-4 rounded-[1.25rem] border-[3px] border-black flex flex-col justify-center transition-all ${
+                    className={`h-[110px] p-4 pr-12 rounded-[1.25rem] border-[3px] border-black flex flex-col justify-center transition-all ${
                       isIncluded && !isFlipped
                         ? 'bg-white dark:bg-gray-800 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]' 
                         : isFlipped
@@ -6233,49 +6568,87 @@ const totalSpend = grandTotal;
             })}
           </div>
         </div>
+        </section>
       )}
 
 
 
 
-<div className="w-full space-y-8">
-    {/* BLOCK 1: UPCOMING */}
-    {upcomingItems.length > 0 && (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between pl-2">
-        <h3 className="text-xs font-black text-gray-400 uppercase tracking-widest">
-          Upcoming Commitments
-        </h3>
-        {/* Optional: Small top-right toggle */}
-        {upcomingItems.length > 1 && (
-          <button
-            type="button"
-            onClick={() => setIsUpcomingExpanded(!isUpcomingExpanded)}
-            className="text-[9px] font-black uppercase tracking-widest text-indigo-500 bg-indigo-50 dark:bg-indigo-900/20 px-2 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 transition-colors"
-          >
-            {isUpcomingExpanded ? 'Show Less' : 'View All'}
-          </button>
-        )}
-      </div>
+        {/* PLANNED EXPENSES TRAY — independent from dated timeline commitments. */}
+        <section className="rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+          <div className="mb-3 flex items-center justify-between gap-2 border-l-4 border-amber-400 pl-3">
+            <div>
+              <h3 className="text-xs font-black uppercase tracking-widest text-gray-900 dark:text-gray-100">Planned Expenses</h3>
+              <p className="mt-1 text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                {formatCurrency(activePlannedExpenses.filter(item => !(item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId))).reduce((sum, item) => sum + (Number(item.amount) || 0), 0))} outstanding
+              </p>
+            </div>
+            <button type="button" onClick={() => { resetPlannedExpenseForm(); setShowPlannedExpenses(true); }} disabled={isReadOnly} className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-black bg-amber-400 text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] disabled:opacity-40" aria-label="Add planned expense"><Plus className="h-4 w-4 stroke-[3]" /></button>
+          </div>
+          <div className="space-y-2">
+            {activePlannedExpenses.length === 0 ? (
+              <div className="rounded-xl border-2 border-dashed border-gray-300 px-3 py-5 text-center text-[11px] font-semibold text-gray-400">No planned expenses yet.</div>
+            ) : activePlannedExpenses.map(item => {
+              const isRecorded = !!item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId);
+              return (
+                <div key={item.id} className={`rounded-xl border-2 border-black p-3 transition-colors ${isRecorded ? 'bg-gray-100/80 dark:bg-gray-800/70 opacity-75' : 'bg-white dark:bg-gray-800'}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2"><p className="break-words text-xs font-black text-gray-900 dark:text-gray-100">{item.name}</p><span className={`rounded border border-black px-1.5 py-0.5 text-[8px] font-black uppercase ${isRecorded ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}`}>{isRecorded ? 'Recorded' : 'Planned'}</span></div>
+                      <p className="mt-1 text-[10px] font-bold text-gray-500">{formatCurrency(Number(item.amount) || 0)}{item.dueDate ? ` · Due ${new Date(`${item.dueDate}T00:00:00`).toLocaleDateString()}` : ' · No date set'}</p>
+                    </div>
+                    {!isReadOnly && <div className="flex shrink-0 gap-1"><button type="button" onClick={() => { editPlannedExpense(item); setShowPlannedExpenses(true); }} className="rounded-md border border-black p-1" title="Edit planned expense"><Pencil className="h-3 w-3" /></button><button type="button" onClick={() => deletePlannedExpense(item.id)} className="rounded-md border border-black p-1 text-red-600" title="Delete planned expense"><Trash2 className="h-3 w-3" /></button></div>}
+                  </div>
+                  {!isRecorded && !isReadOnly && <div className="mt-2 flex gap-2"><select value={plannedExpenseAccountId} onChange={e => setPlannedExpenseAccountId(e.target.value)} className="min-w-0 flex-1 rounded-lg border-2 border-black bg-white px-2 py-1.5 text-[10px] font-bold dark:bg-gray-900"><option value="">Payment account</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.bank}</option>)}</select><button type="button" onClick={() => recordPlannedExpensePayment(item)} disabled={recordingPlannedExpenseId === item.id} className="shrink-0 rounded-lg border-2 border-black bg-emerald-400 px-2 py-1.5 text-[9px] font-black uppercase text-black disabled:opacity-50">{recordingPlannedExpenseId === item.id ? 'Saving…' : 'Record'}</button></div>}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+        </div>
 
-      <div className="flex flex-col gap-1 pl-4 ml-6 border-l-2 border-dashed border-gray-300 dark:border-gray-700 transition-all duration-300">
-        {(isUpcomingExpanded ? upcomingItems : upcomingItems.slice(0, 1)).map(item => (
+        {/* TIMELINE TRAY — constrained to the left column's grid-row height. */}
+        <section className="min-w-0 min-h-0 overflow-hidden rounded-2xl border-[3px] border-black bg-white/80 dark:bg-gray-900 p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-l-4 border-indigo-500 pl-3">
+            <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-gray-900 dark:text-gray-100">{timelinePage === 'upcoming' ? 'Upcoming Commitments' : 'Daily Ledger'}</h3>
+            <div className="flex rounded-lg border-2 border-black bg-gray-100 p-0.5 dark:bg-gray-800">
+              <button type="button" onClick={() => setTimelinePage('upcoming')} className={`rounded-md px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wide ${timelinePage === 'upcoming' ? 'bg-indigo-600 text-white' : 'text-gray-500'}`}>Upcoming</button>
+              <button type="button" onClick={() => setTimelinePage('ledger')} className={`rounded-md px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wide ${timelinePage === 'ledger' ? 'bg-indigo-600 text-white' : 'text-gray-500'}`}>Daily Ledger</button>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pl-1 pr-1">
+          {timelinePage === 'upcoming' && <div className="w-full space-y-8">
+    {/* BLOCK 1: UPCOMING */}
+    {timelineCommitments.length === 0 && (
+      <div className="rounded-xl border-2 border-dashed border-gray-300 px-4 py-10 text-center text-xs font-semibold text-gray-400">No commitments for this paycheck yet.</div>
+    )}
+    {timelineCommitments.length > 0 && (
+    <div className="space-y-3">
+      <div className="flex flex-col gap-1 pl-12 ml-6 border-l-2 border-dashed border-gray-300 dark:border-gray-700 transition-all duration-300">
+        {timelineCommitments.map(item => (
           <TimelineCard 
             key={item.id} 
             item={item} 
-            isSettled={false}
+            isSettled={!!item.isPaid || !!item.isTargetMet}
             onPay={() => handleTimelinePay(item)}
             onInfo={(subId) => handleTimelineInfo(item, subId)}
-            onToggle={() => {
-              if (item.type === 'credit') {
-                setExcludedCreditIds(prev => {
-                  const next = new Set(prev);
-                  const rawId = item.id.replace('credit-', '');
-                  const key = `${rawId}-${activePeriodIndex}`;
-                  if (next.has(key)) next.delete(key); else next.add(key);
-                  return next;
-                });
-              } else if (item.type === 'installment') {
+            onDelete={() => {
+    if (!item.rawItem?.isRollover) return;
+    setSetupData(prev => ({
+      ...prev,
+      Fixed: (prev['Fixed'] || []).filter(i => i.id !== item.id)
+    }));
+  }}
+  onToggle={() => {
+    if (item.type === 'credit') {
+      setExcludedCreditIds(prev => {
+        const next = new Set(prev);
+        const rawId = item.id.replace('credit-', '');
+        const key = `${rawId}-${activePeriodIndex}`;
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return next;
+      });
+    } else if (item.type === 'installment') {
                 setExcludedInstallmentIds(prev => {
                   const next = new Set(prev);
                   if (next.has(item.id)) next.delete(item.id); else next.add(item.id);
@@ -6311,19 +6684,7 @@ const totalSpend = grandTotal;
         ))}
       </div>
 
-            {/* 🟢 THE EXPAND BUTTON */}
-            {!isUpcomingExpanded && upcomingItems.length > 1 && (
-        <div className="pl-10 mt-1">
-          <button
-            type="button"
-            onClick={() => setIsUpcomingExpanded(true)}
-            className="w-full py-2.5 flex items-center justify-center gap-2 border-2 border-dashed border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 rounded-[1.25rem] text-[10px] font-black text-amber-700 dark:text-amber-500 hover:text-amber-900 hover:border-amber-400 hover:bg-amber-200 dark:hover:bg-amber-900/40 dark:hover:text-amber-400 dark:hover:border-amber-500 transition-all uppercase tracking-widest"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-            View {upcomingItems.length - 1} more upcoming {upcomingItems.length - 1 === 1 ? 'item' : 'items'}
-          </button>
-        </div>
-      )}
+
 
     </div>
   )}
@@ -6397,29 +6758,18 @@ const totalSpend = grandTotal;
     */}
 </div>
 
+          }
+          {timelinePage === 'ledger' && <>
                         {/* 🟢 DAILY CASH FLOW LEDGER ACCORDIONS */}
+      {dailyLedger.length === 0 && (
+        <div className="rounded-xl border-2 border-dashed border-gray-300 px-4 py-10 text-center text-xs font-semibold text-gray-400">No cash flow entries for this paycheck yet.</div>
+      )}
       {dailyLedger.length > 0 && (
-        <div className="mt-8 space-y-4">
-          
-          <div className="flex items-center justify-between pl-2">
-            <h3 className="text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-2">
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-              Daily Cash Flow Ledger
-            </h3>
-            {dailyLedger.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setIsLedgerExpanded(!isLedgerExpanded)}
-                className="text-[9px] font-black uppercase tracking-widest text-gray-500 bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded-md border border-gray-200 dark:border-gray-700 transition-colors hover:text-gray-900 dark:hover:text-gray-100"
-              >
-                {isLedgerExpanded ? 'Show Less' : 'View All'}
-              </button>
-            )}
-          </div>
+        <div className="mt-2 space-y-4">
           
           <div className="flex flex-col gap-4 pl-4 border-l-2 border-solid border-gray-200 dark:border-gray-800">
             {/* 🟢 SLICE THE ARRAY IF COLLAPSED */}
-            {(isLedgerExpanded ? dailyLedger : dailyLedger.slice(0, 1)).map((dayGroup) => {
+            {dailyLedger.map((dayGroup) => {
               const bucketId = `day-${dayGroup.dateStr}`;
               const isExpanded = expandedLedgerIds.has(bucketId);
 
@@ -6527,21 +6877,12 @@ const totalSpend = grandTotal;
               );
             })}
           </div>
-            {/* 🟢 THE LEDGER EXPAND BUTTON */}
-            {!isLedgerExpanded && dailyLedger.length > 1 && (
-            <div className="pl-6 mt-2">
-              <button
-                type="button"
-                onClick={() => setIsLedgerExpanded(true)}
-                className="w-full py-2.5 flex items-center justify-center gap-2 border-2 border-dashed border-gray-300 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/30 rounded-[1.25rem] text-[10px] font-black text-gray-500 hover:text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 transition-all uppercase tracking-widest"
-              >
-                <ChevronDown className="w-3.5 h-3.5" />
-                View {dailyLedger.length - 1} earlier {dailyLedger.length - 1 === 1 ? 'day' : 'days'}
-              </button>
-            </div>
-          )}
         </div>
       )}
+          </>}
+          </div>
+        </section>
+      </div>
 
 
 
@@ -6634,7 +6975,6 @@ const totalSpend = grandTotal;
             }
           });
         })()}
-      </div>
 
       
 
@@ -6652,8 +6992,13 @@ const totalSpend = grandTotal;
   <X className="w-4 h-4 text-black dark:text-white" />
 </button>
 
-            <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 mb-1">Pay {showPayModal.biller.name}</h2>
-            <p className="text-gray-500 dark:text-gray-400 text-xs mb-4">{payFormData.transactionId ? `Updating payment for ${showPayModal.schedule.month}` : `Recording payment for ${showPayModal.schedule.month}`}</p>
+           <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 mb-1">Pay {showPayModal.biller.name}</h2>
+                <p className="text-gray-500 dark:text-gray-400 text-xs mb-1">{payFormData.transactionId ? `Updating payment for ${showPayModal.schedule.month}` : `Recording payment for ${showPayModal.schedule.month}`}</p>
+                {showPayModal.schedule.id && (
+                    <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mb-4 break-all">
+                        Schedule ID: {showPayModal.schedule.id}
+                    </p>
+                )}
             <form onSubmit={handlePaySubmit} className="space-y-4">
               <div>
                 <label className="block text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1">Amount</label>
@@ -6730,14 +7075,19 @@ const totalSpend = grandTotal;
           <div className="bg-white dark:bg-gray-900 border-4 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] rounded-2xl w-full max-w-sm p-6 relative transition-colors">
             <button onClick={() => setShowTransactionModal(false)} className="absolute right-4 top-4 p-1.5 hover:bg-gray-100 rounded-full transition-colors"><X className="w-5 h-5 text-gray-400" /></button>
             {/* 🟢 UPDATED: Stacked Modal Header with Item Name */}
-            <div className="mb-4 pr-6">
-              <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-none">
-                {transactionFormData.id ? 'Edit Payment' : 'Record Payment'}
-              </h2>
-              <p className="text-[10px] font-black text-gray-500 uppercase tracking-widest mt-1.5 truncate">
-                {transactionFormData.name || 'Transaction'}
-              </p>
-            </div>
+             <div className="mb-4 pr-6">
+                    <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-none">
+                        {transactionFormData.id ? 'Edit Payment' : 'Record Payment'}
+                    </h2>
+                    <p className="text-[10px] font-black text-gray-500 uppercase tracking-widest mt-1.5 truncate">
+                        {transactionFormData.name || 'Transaction'}
+                    </p>
+                    {transactionFormData.paymentScheduleId && (
+                        <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mt-1 break-all">
+                            Schedule ID: {transactionFormData.paymentScheduleId}
+                        </p>
+                    )}
+                </div>
             <form onSubmit={handleTransactionSubmit} className="space-y-4">
               <div>
                 <label className="block text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1">Amount</label>
@@ -7390,8 +7740,13 @@ const totalSpend = grandTotal;
     </div>
 
                     <h2 className="text-xl font-black text-gray-900 dark:text-gray-100 leading-tight mb-1">{isItemFronted ? 'Pay Back Savings' : item.name}</h2>
-                    <p className="text-gray-500 dark:text-gray-400 text-xs font-bold uppercase tracking-widest">{isItemFronted ? `For ${item.name} (${showCreditPayModal.bank})` : showCreditPayModal.bank}</p>
-                  </div>
+        <p className="text-gray-500 dark:text-gray-400 text-xs font-bold uppercase tracking-widest">{isItemFronted ? `For ${item.name} (${showCreditPayModal.bank})` : showCreditPayModal.bank}</p>
+        {item.scheduleId && (
+          <p className="text-[9px] font-mono text-gray-400 dark:text-gray-500 mt-1 break-all">
+            {item.type === 'base' ? 'Statement ID' : 'Schedule ID'}: {item.scheduleId}
+          </p>
+        )}
+      </div>
 
                   {isItemFronted ? (
                     // 🟢 REIMBURSEMENT FORM
@@ -7499,7 +7854,6 @@ const totalSpend = grandTotal;
                             if (debitError) throw debitError;
 
                             const targetStatementPeriod = `${selectedYear}-${String(MONTHS.indexOf(selectedMonth) + 1).padStart(2, '0')}`;
-
 const { data: creditTx, error: creditError } = await createTransaction({
   name: `${showCreditPayModal.bank} Payment - ${item.name}`,
   amount: -Math.abs(amount),
@@ -7507,7 +7861,8 @@ const { data: creditTx, error: creditError } = await createTransaction({
   payment_method_id: showCreditPayModal.accountId,
   transaction_type: 'credit_payment',
   related_transaction_id: debitTx?.id,
-  notes: `Statement: ${targetStatementPeriod} | Budget Timing: ${selectedTiming}`
+  // 🟢 FIX: Stamp the actual Statement UUID so settlement is bulletproof!
+  notes: `StatementID: ${item.scheduleId} | Statement: ${targetStatementPeriod} | Budget Timing: ${selectedTiming}`
 } as any);
 
 
@@ -8629,20 +8984,20 @@ const { data: creditTx, error: creditError } = await createTransaction({
                             show: true,
                             title: 'Delete Transaction',
                             message: `Are you sure you want to delete "${selectedTx.name}"? This cannot be undone.`,
-                            onConfirm: async () => {
-                              setConfirmModal(prev => ({ ...prev, show: false }));
-                              try {
-                                const { error } = await deleteTransactionAndRevertSchedule(selectedTx.id);
-                                if (error) throw error;
-                                
-                                // Force the app to refresh the data
-                                window.dispatchEvent(new Event('transactions_updated'));
-                                setSelectedTx(null);
-                              } catch (error) {
-                                console.error('Error deleting transaction:', error);
-                                alert('Failed to delete transaction.');
-                              }
-                            }
+                               onConfirm: async () => {
+                setConfirmModal(prev => ({ ...prev, show: false }));
+                try {
+                  // 🟢 FIX: Delete the payment + credit_payment pair, then refresh local state
+                  await handleDeleteTransactionPair(selectedTx.id);
+                  await reloadTransactions();
+                  await reloadPaymentSchedules();
+                  if (onTransactionDeleted) onTransactionDeleted();
+                  setSelectedTx(null);
+                } catch (error) {
+                  console.error('Error deleting transaction:', error);
+                  alert('Failed to delete transaction.');
+                }
+              }
                           });
                         }}
                         className="flex-1 flex items-center justify-center gap-2 py-3 bg-red-400 hover:bg-red-500 text-black font-black uppercase tracking-wider text-xs rounded-xl border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:shadow-none hover:translate-x-[1px] hover:translate-y-[1px] transition-all"
@@ -8694,6 +9049,84 @@ const { data: creditTx, error: creditError } = await createTransaction({
           </Portal>
         );
       })()}
+
+
+      {showPlannedExpenses && (
+        <Portal>
+          <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-black/60 p-3 backdrop-blur-sm" onClick={() => setShowPlannedExpenses(false)}>
+            <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border-4 border-black bg-white p-5 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] dark:bg-gray-900" onClick={e => e.stopPropagation()}>
+              <div className="mb-4 flex items-start justify-between gap-3 border-b-2 border-black pb-3">
+                <div>
+                  <h2 className="text-lg font-black uppercase tracking-tight text-gray-900 dark:text-white">Planned Expenses</h2>
+                  <p className="mt-1 text-xs font-semibold text-gray-500">{selectedMonth} {selectedYear} · Paycheck {activePeriodIndex}</p>
+                </div>
+                <button type="button" onClick={() => setShowPlannedExpenses(false)} className="rounded-lg border-2 border-black p-1.5 text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800" aria-label="Close planned expenses"><X className="h-4 w-4" /></button>
+              </div>
+
+              <div className="mb-5 space-y-2">
+                {activePlannedExpenses.length === 0 ? (
+                  <div className="rounded-xl border-2 border-dashed border-gray-300 p-5 text-center text-sm font-semibold text-gray-400">No planned expenses for this paycheck yet.</div>
+                ) : activePlannedExpenses.map(item => {
+                  const isRecorded = !!item.recordedTransactionId && (transactions || []).some((tx: any) => tx.id === item.recordedTransactionId);
+                  return (
+                    <div key={item.id} className="rounded-xl border-2 border-black p-3 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="break-words text-sm font-black text-gray-900 dark:text-white">{item.name}</p>
+                            <span className={`rounded border border-black px-2 py-0.5 text-[9px] font-black uppercase ${isRecorded ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}`}>{isRecorded ? 'Recorded' : 'Planned'}</span>
+                          </div>
+                          <p className="mt-1 text-xs font-bold text-gray-500">{formatCurrency(Number(item.amount) || 0)}{item.dueDate ? ` · Due ${new Date(`${item.dueDate}T00:00:00`).toLocaleDateString()}` : ''}</p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!isRecorded && <button type="button" onClick={() => editPlannedExpense(item)} className="rounded-lg border-2 border-black p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="Edit planned expense"><Pencil className="h-3.5 w-3.5" /></button>}
+                          <button type="button" onClick={() => deletePlannedExpense(item.id)} className="rounded-lg border-2 border-black p-1.5 text-red-600 hover:bg-red-50" title="Delete planned expense"><Trash2 className="h-3.5 w-3.5" /></button>
+                        </div>
+                      </div>
+                      {!isRecorded && (
+                        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                          <select value={plannedExpenseAccountId} onChange={e => setPlannedExpenseAccountId(e.target.value)} className="min-w-0 flex-1 rounded-lg border-2 border-black bg-white px-2 py-2 text-xs font-bold dark:bg-gray-800">
+                            <option value="">Select payment account</option>
+                            {accounts.map(account => <option key={account.id} value={account.id}>{account.bank}</option>)}
+                          </select>
+                          <button type="button" onClick={() => recordPlannedExpensePayment(item)} disabled={recordingPlannedExpenseId === item.id} className="rounded-lg border-2 border-black bg-emerald-500 px-3 py-2 text-xs font-black uppercase text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:bg-emerald-400 disabled:opacity-50">{recordingPlannedExpenseId === item.id ? 'Recording…' : 'Record Payment'}</button>
+                        </div>
+                      )}
+                      {isRecorded && (
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <p className="text-[10px] font-bold text-green-700 dark:text-green-400">Payment recorded. This planned item remains saved.</p>
+                          {onTransactionClick && (() => {
+                            const linkedTransaction = (transactions || []).find((tx: any) => tx.id === item.recordedTransactionId);
+                            return linkedTransaction ? (
+                              <button type="button" onClick={() => onTransactionClick(linkedTransaction)} className="shrink-0 text-[10px] font-black uppercase text-indigo-600 underline dark:text-indigo-400">View Transaction</button>
+                            ) : null;
+                          })()}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="rounded-xl border-2 border-black bg-gray-50 p-3 dark:bg-gray-800">
+                <h3 className="mb-3 text-xs font-black uppercase tracking-widest">{editingPlannedExpenseId ? 'Edit Planned Expense' : 'Add Planned Expense'}</h3>
+                <div className="space-y-2">
+                  <input value={plannedExpenseName} onChange={e => setPlannedExpenseName(e.target.value)} placeholder="Expense name" className="w-full rounded-lg border-2 border-black bg-white px-3 py-2 text-sm font-bold dark:bg-gray-900" />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input type="number" min="0.01" step="0.01" value={plannedExpenseAmount} onChange={e => setPlannedExpenseAmount(e.target.value)} placeholder="Amount" className="w-full rounded-lg border-2 border-black bg-white px-3 py-2 text-sm font-bold dark:bg-gray-900" />
+                    <input type="date" aria-label="Due date (optional)" title="Due date (optional)" value={plannedExpenseDueDate} onChange={e => setPlannedExpenseDueDate(e.target.value)} className="w-full min-w-0 rounded-lg border-2 border-black bg-white px-2 py-2 text-sm font-bold dark:bg-gray-900" />
+                  </div>
+                  <div className="flex gap-2">
+                    {editingPlannedExpenseId && <button type="button" onClick={resetPlannedExpenseForm} className="flex-1 rounded-lg border-2 border-black bg-white px-3 py-2 text-xs font-black uppercase dark:bg-gray-900">Cancel Edit</button>}
+                    <button type="button" disabled={!plannedExpenseName.trim() || !(Number(plannedExpenseAmount) > 0)} onClick={savePlannedExpense} className="flex-1 rounded-lg border-2 border-black bg-amber-400 px-3 py-2 text-xs font-black uppercase text-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] disabled:opacity-40">{editingPlannedExpenseId ? 'Save Changes' : 'Add to Paycheck'}</button>
+                  </div>
+                </div>
+              </div>
+              <p className="mt-3 text-[10px] font-semibold text-gray-500">Planned amounts are saved with this paycheck but are not included in actual spending. Recording payment creates a real transaction.</p>
+            </div>
+          </div>
+        </Portal>
+      )}
 
       {/* 🟢 RECEIPT PREVIEW OVERLAY */}
       {previewReceiptUrl && (
@@ -8751,4 +9184,3 @@ const ConfirmDialog: React.FC<{ show: boolean; title: string; message: string; o
 );
 
 export default Budget;
-

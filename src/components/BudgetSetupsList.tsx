@@ -20,6 +20,73 @@ interface BudgetSetupsListProps {
   accounts?: any[];
 }
 
+
+type PaycheckBadgeStatus = 'live' | 'projected';
+
+const getGroupPaycheckStatuses = (
+  group: { month: string; year: number; setups: SavedBudgetSetup[] },
+  transactions: any[]
+): Record<number, PaycheckBadgeStatus> => {
+  const masterSetup = group.setups.find(s => s.timing === 'unified')
+    || group.setups.find(s => s.data && s.data._periodTotals)
+    || [...group.setups].sort((a, b) => (b.totalAmount || 0) - (a.totalAmount || 0))[0]
+    || group.setups[0];
+
+  const periodKeys = new Set<number>([1, 2]);
+  Object.keys(masterSetup?.data?._periodTotals || {}).forEach(key => {
+    const n = Number(key);
+    if (Number.isInteger(n) && n > 0) periodKeys.add(n);
+  });
+
+  const result: Record<number, PaycheckBadgeStatus> = {};
+  periodKeys.forEach(periodIndex => {
+    const timing = periodIndex === 1 ? '1/2' : periodIndex === 2 ? '2/2' : `${periodIndex}/${periodIndex}`;
+    const specificSetup = masterSetup?.data?._periodTotals
+      ? masterSetup
+      : group.setups.find(s => s.timing === timing) || masterSetup;
+
+    const actualRaw = specificSetup?.data?._actualSalaryByPeriod?.[periodIndex]
+      ?? specificSetup?.data?._actualSalary;
+    const actualValue = actualRaw !== undefined && actualRaw !== null && String(actualRaw).trim() !== ''
+      ? Number(actualRaw)
+      : 0;
+
+    const periodName = ['First', 'Second', 'Third', 'Fourth', 'Fifth'][periodIndex - 1];
+    const paycheckName = periodName ? `${periodName} Paycheck` : `Paycheck ${periodIndex}`;
+    const targetLabel = `Income - ${group.month} (${paycheckName})`;
+    const legacyLabel = periodIndex === 1 ? '1/2' : periodIndex === 2 ? '2/2' : `${periodIndex}/${periodIndex}`;
+    const monthIndex = MONTHS.indexOf(group.month);
+
+    const hasTransactionIncome = (transactions || []).some(tx => {
+      if (tx.transaction_type !== 'income') return false;
+      const date = new Date(tx.date);
+      if (Number.isNaN(date.getTime())) return false;
+
+      const notes = String(tx.notes || '').split('|')[0].trim();
+      const name = String(tx.name || '').trim().toLowerCase();
+      const tagged = notes.startsWith('Income -') || notes.startsWith('Income Record');
+      const primary = tagged || name === 'salary' || name === 'income';
+      if (!primary) return false;
+
+      const sameMonth = date.getFullYear() === group.year && date.getMonth() === monthIndex;
+      const nextMonthDate = new Date(group.year, monthIndex + 1, 1);
+      const followingMonth = date.getFullYear() === nextMonthDate.getFullYear()
+        && date.getMonth() === nextMonthDate.getMonth();
+
+      if (notes === targetLabel) return sameMonth || followingMonth;
+      if (tagged) return sameMonth && (notes.endsWith(`- ${legacyLabel}`) || notes.endsWith(`-${legacyLabel}`));
+      if (!sameMonth) return false;
+
+      const fallbackPeriod = date.getDate() <= 15 ? 1 : 2;
+      return fallbackPeriod === periodIndex;
+    });
+
+    result[periodIndex] = actualValue > 0 || hasTransactionIncome ? 'live' : 'projected';
+  });
+
+  return result;
+};
+
 export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
   setups,
   title,
@@ -106,14 +173,27 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
       >
         {sortedGroups.map((group) => {
           const mainSetup = group.setups[0];
+          const groupPeriodStatuses = getGroupPaycheckStatuses(group, transactions || []);
+          const statusValues = Object.values(groupPeriodStatuses);
+          const allPeriodsLive = statusValues.length > 0 && statusValues.every(status => status === 'live');
+          const allPeriodsProjected = statusValues.length > 0 && statusValues.every(status => status === 'projected');
+          const hasMixedPeriodStatus = !allPeriodsLive && !allPeriodsProjected;
 
           return (
             <div key={group.key} className="snap-center shrink-0 w-full md:w-[400px] bg-white dark:bg-gray-900 border-4 border-black rounded-[1.75rem] sm:rounded-[2rem] p-5 sm:p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] flex flex-col justify-between transition-colors">
               <div>
                 <div className="flex justify-between items-center mb-5 sm:mb-6">
-                   <h3 className="text-xl sm:text-2xl font-black text-gray-900 dark:text-gray-100 uppercase tracking-tight">
-                     {group.month} {group.year}
-                   </h3>
+                   <div className="flex items-center gap-2 flex-wrap">
+                     <h3 className="text-xl sm:text-2xl font-black text-gray-900 dark:text-gray-100 uppercase tracking-tight">
+                       {group.month} {group.year}
+                     </h3>
+                     {allPeriodsLive && (
+                       <span className="bg-green-100 text-green-800 border-2 border-black text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Live</span>
+                     )}
+                     {allPeriodsProjected && (
+                       <span className="bg-indigo-100 text-indigo-800 border-2 border-black text-[9px] font-black uppercase px-2 py-0.5 rounded-md">Projected</span>
+                     )}
+                   </div>
                    {isArchived && <span className="bg-amber-100 text-amber-800 border-2 border-black text-[10px] font-black uppercase px-2 py-0.5 sm:py-1 rounded-lg">Archived</span>}
                 </div>
 
@@ -161,7 +241,7 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
                       const actualValue = actualStr && String(actualStr).trim() !== '' ? parseFloat(String(actualStr)) : null;
                       const incomeToUse = actualValue !== null && !isNaN(actualValue) ? actualValue : parseFloat(String(projectedStr || '0'));
 
-                      const hasLiveIncome = actualValue !== null && actualValue > 0;
+                      const hasLiveIncome = groupPeriodStatuses[tabNum] === 'live';
                       let spent = 0;
 
                       if (hasLiveIncome) {
@@ -248,8 +328,14 @@ export const BudgetSetupsList: React.FC<BudgetSetupsListProps> = ({
                       return (
                         <div key={periodIndex} className="space-y-1 sm:space-y-2">
                           <div className="flex justify-between items-end">
-                            <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                            <span className="flex items-center gap-2 text-[10px] sm:text-[11px] font-black uppercase tracking-wider text-gray-500 dark:text-gray-400">
                               {timingLabel}
+                              {hasMixedPeriodStatus && groupPeriodStatuses[periodIndex] === 'live' && (
+                                <span className="bg-green-100 text-green-800 border border-black text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md">Live</span>
+                              )}
+                              {hasMixedPeriodStatus && groupPeriodStatuses[periodIndex] === 'projected' && (
+                                <span className="bg-indigo-100 text-indigo-800 border border-black text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md">Projected</span>
+                              )}
                             </span>
                             <span className={`text-xs font-black ${isOverBudget ? 'text-red-500' : 'text-green-600'}`}>
                               {formatCurrency(Math.abs(remaining))} {isOverBudget ? 'Over' : 'Left'}

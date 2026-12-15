@@ -181,6 +181,13 @@ export interface CategorizedSetupItem {
   isRollover?: boolean;     // Flags this item as a pushed credit balance
   accountId?: string;       // Routes the payment to the correct card
   statementId?: string;     // Stamps the resulting payment with the exact cycle
+
+  // Planned Expense metadata (stored in SavedBudgetSetup.data._plannedExpenses)
+  isPlannedExpense?: boolean;
+  periodIndex?: number;
+  dueDate?: string | null;
+  recordedTransactionId?: string | null;
+  recordedAt?: string | null;
 }
 
 

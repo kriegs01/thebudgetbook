@@ -4,6 +4,9 @@
 import { squeezeMariBank } from './parsers/maribank'; // Adjust this path to where your maribank.ts actually lives!
 import { squeezeMaya } from './parsers/maya'; // 🟢 Import the new parser
 import { squeezeGoTyme } from './parsers/goTyme';
+import { parseUnionBankCreditExcel, parseUnionBankCreditRows } from './parsers/unionbankCredit';
+import { readXlsx } from 'hucre/xlsx';
+
 
 // A standardized transaction structure that ALL parsers must output
 export interface ParsedTransaction {
@@ -38,4 +41,22 @@ export const extractTransactions = (bankId: string, extractedText: string) => {
       console.warn(`No parser configured for bank ID: ${bankId}`);
       return [];
   }
+};
+
+
+export { parseUnionBankCreditExcel };
+
+
+/**
+ * Reads and parses a password-protected UnionBank XLSX in the browser.
+ * hucre uses the Web Crypto API for Office Agile decryption, so no Node.js
+ * Buffer, stream, or crypto polyfills are required in Vite/Safari.
+ */
+export const parseUnionBankCreditExcelWithPassword = async (
+  arrayBuffer: ArrayBuffer,
+  password: string,
+) => {
+  const workbook = await readXlsx(arrayBuffer, { password });
+  const rows = workbook.sheets.flatMap(sheet => sheet.rows as unknown[][]);
+  return parseUnionBankCreditRows(rows);
 };
